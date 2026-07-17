@@ -1,7 +1,9 @@
 import os
 import shutil
 import tempfile
+from dotenv import load_dotenv
 
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 import requests
 from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, status, UploadFile, File, Body
 from fastapi.responses import RedirectResponse, FileResponse
