@@ -15,3 +15,4 @@ torchaudio
 simple-diarizer
 pydub
 soundfile
+alembic

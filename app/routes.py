@@ -217,7 +217,20 @@ def create_meeting(current_user: User = Depends(get_current_user)):
 
     return {"meet_link": result.get("hangoutLink"), "full_response": result}
 
-
+@router.get("/me")
+def get_me(
+    current_user: User = Depends(get_current_user),
+):
+    return {
+        "success": True,
+        "data": {
+            "id": current_user.id,
+            "email": current_user.email,
+            "name": current_user.name,
+            "role": current_user.role,
+        },
+    }
+    
 # ─── Add Meeting ──────────────────────────────────────────────────────────────
 @router.post("/add-meeting")
 def add_meeting(

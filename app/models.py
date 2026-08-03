@@ -10,6 +10,7 @@ class User(Base):
     email = Column(String, unique=True)
     name = Column(String)
     access_token = Column(String)
+    role = Column(String, nullable=False, default="user", server_default="user")
 
 
 class Meeting(Base):

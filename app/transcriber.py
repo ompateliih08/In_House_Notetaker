@@ -331,7 +331,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     print(f"[transcriber] Participants: {participants}")
     print(f"[transcriber] Timeline events: {len(speaker_timeline or [])}")
 
-    if duration < 120:
+    if duration < 30:
         if clean_path and os.path.exists(clean_path):
             os.remove(clean_path)
         return {
