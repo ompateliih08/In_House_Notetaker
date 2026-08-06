@@ -335,6 +335,9 @@ def transcribe_with_diarization(
     if not os.path.exists(file_path):
         return {"error": f"Audio file not found: {file_path}"}
 
+    raw_audio_path = file_path
+    asr_audio_path = file_path
+
     # ── Audio Cleanup (Noise Reduction) ───────────────────────────────────────
     clean_path = None
     try:
@@ -342,19 +345,19 @@ def transcribe_with_diarization(
         import tempfile
         clean_path = os.path.join(tempfile.gettempdir(), f"clean_{uuid.uuid4().hex}.wav")
         print(f"[transcriber] Cleaning audio (removing mic rumble/air)...")
-        # highpass=f=80 removes low frequency wind/breath noise. afftdn removes background hiss.
+        # Keep diarization on the raw audio and use the cleaned copy only for ASR.
         subprocess.run(
             ["ffmpeg", "-y", "-i", file_path, "-af", "highpass=f=80,afftdn=nf=-25", clean_path],
             capture_output=True, check=True
         )
-        file_path = clean_path
-        print(f"[transcriber] Cleaned audio saved to {file_path}")
+        asr_audio_path = clean_path
+        print(f"[transcriber] Cleaned audio saved to {asr_audio_path}")
     except Exception as e:
         print(f"[transcriber] Audio cleanup failed: {e}. Proceeding with original audio.")
         clean_path = None
 
     # ── Duration check ────────────────────────────────────────────────────────
-    duration = get_audio_duration(file_path)
+    duration = get_audio_duration(raw_audio_path)
     print(f"[transcriber] Duration: {duration:.1f}s")
     print(f"[transcriber] Participants: {participants}")
     participant_name_map = participant_name_map or {}
@@ -375,14 +378,15 @@ def transcribe_with_diarization(
     # ── Load Whisper model ────────────────────────────────────────────────────
     print("[transcriber] Loading Whisper model...")
     from faster_whisper import WhisperModel
+    whisper_model_name = os.environ.get("WHISPER_MODEL", "large-v3")
     compute_type = "float16" if device == "cuda" else "int8"
-    model = WhisperModel("medium", device=device, compute_type=compute_type)
+    model = WhisperModel(whisper_model_name, device=device, compute_type=compute_type)
 
     # ── Language detection ────────────────────────────────────────────────────
     print("[transcriber] Detecting language...")
     try:
         _, info_detect = model.transcribe(
-            file_path,
+            asr_audio_path,
             beam_size=1,
             language=None,
             without_timestamps=True
@@ -407,7 +411,7 @@ def transcribe_with_diarization(
     # ── Transcribe ────────────────────────────────────────────────────────────
     print("[transcriber] Transcribing...")
     segments_raw, info = model.transcribe(
-        file_path,
+        asr_audio_path,
         beam_size=5,
         word_timestamps=True,
         language=use_language,
@@ -449,21 +453,31 @@ def transcribe_with_diarization(
         print("[transcriber] Trying pyannote diarization...")
         warnings.filterwarnings("ignore")
 
+        pipeline_name = os.environ.get(
+            "PYANNOTE_MODEL",
+            "pyannote/speaker-diarization-community-1",
+        )
         hf_token = os.environ.get("HUGGINGFACE_TOKEN")
-        print('hf_token------->',hf_token)
-        if not hf_token:
-            raise ValueError("HUGGINGFACE_TOKEN not set")
+        pyannoteai_token = os.environ.get("PYANNOTEAI_API_KEY")
+        pipeline_token = pyannoteai_token if "precision-2" in pipeline_name else hf_token
+
+        if not pipeline_token:
+            raise ValueError("No pyannote token available")
 
         from pyannote.audio import Pipeline
-        pipeline = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1",
-            token=hf_token
-        )
+        pipeline = Pipeline.from_pretrained(pipeline_name, token=pipeline_token)
 
-        diarization = pipeline(file_path, num_speakers=num_spk)
+        try:
+            pipeline.to(device)
+        except Exception:
+            pass
 
-        # Handle Pyannote v4 vs v3 output formats
-        if hasattr(diarization, "speaker_diarization"):
+        diarization = pipeline(raw_audio_path, num_speakers=num_spk)
+
+        # Prefer exclusive speaker turns when available, then fall back to regular diarization.
+        if hasattr(diarization, "exclusive_speaker_diarization") and diarization.exclusive_speaker_diarization:
+            diarization_annotation = diarization.exclusive_speaker_diarization
+        elif hasattr(diarization, "speaker_diarization"):
             diarization_annotation = diarization.speaker_diarization
         else:
             diarization_annotation = diarization
