@@ -1,3 +1,4 @@
+#last code new chat claude by you 
 import time
 import subprocess
 import signal
@@ -27,6 +28,10 @@ _participants_lock = threading.Lock()
 # Maps meeting_id → list of active speaker timeline events
 _speaker_timeline: dict[int, list] = {}
 _timeline_lock = threading.Lock()
+
+# Maps meeting_id → stable participant_id -> display name mapping
+_participant_name_map: dict[int, dict] = {}
+_participant_name_map_lock = threading.Lock()
 
 
 # ─── Recording helpers ────────────────────────────────────────────────────────
@@ -121,7 +126,7 @@ def scrape_participants_from_page(page) -> list:
         "option", "settings", "audio", "video", "camera", "keyboard",
         "arrow", "others", "might", "still", "see", "your", "full",
         "frame_person", "more_vert", "videocam", "mic", "call_end",
-        "ai bot", "bot"
+        "ai bot", "bot","show in a tile"
     ]
 
     def is_valid_name(text: str) -> bool:
@@ -159,6 +164,8 @@ def scrape_participants_from_page(page) -> list:
 
         # Try selectors in order — best ones first
         selectors = [
+            ".cxdMu",
+            ".KV1GEc",
             ".zWGUib",
             ".KF4T6b",
             "[data-participant-id] [data-self-name]",
@@ -187,6 +194,26 @@ def scrape_participants_from_page(page) -> list:
 
     print(f"[participants] Final scraped names: {names}")
     return names
+
+
+def snapshot_participant_name_map(page) -> dict:
+    """
+    Capture the current Meet participant map from the page context.
+    Expected shape: {participant_id: display_name, ...}
+    """
+    try:
+        participant_map = page.evaluate(
+            "() => window.participantMap ? JSON.parse(JSON.stringify(window.participantMap)) : {}"
+        )
+        if isinstance(participant_map, dict):
+            cleaned = {}
+            for participant_id, name in participant_map.items():
+                if participant_id and name:
+                    cleaned[str(participant_id)] = str(name).strip()
+            return cleaned
+    except Exception as exc:
+        print(f"[participants] Failed to snapshot participant map: {exc}")
+    return {}
 
 
 # ─── Active speaker tracker ───────────────────────────────────────────────────
@@ -264,6 +291,10 @@ def _trigger_transcription(meeting_id: int, file_path: str, meeting_obj):
             participants = _meeting_participants.pop(meeting_id, [])
         print(f"[transcription] Participants from Meet UI scrape: {participants}")
 
+        with _participant_name_map_lock:
+            participant_name_map = _participant_name_map.pop(meeting_id, {})
+        print(f"[transcription] Participant ID map entries: {len(participant_name_map)}")
+
         # ── Get active speaker timeline ────────────────────────────────────
         with _timeline_lock:
             speaker_timeline = _speaker_timeline.pop(meeting_id, [])
@@ -293,7 +324,7 @@ def _trigger_transcription(meeting_id: int, file_path: str, meeting_obj):
         # ── Start background thread ───────────────────────────────────────
         t = threading.Thread(
             target=_run_transcription_background,
-            args=(meeting_id, file_path, participants, speaker_timeline),
+            args=(meeting_id, file_path, participants, speaker_timeline, participant_name_map),
             daemon=True
         )
         t.start()
@@ -303,7 +334,13 @@ def _trigger_transcription(meeting_id: int, file_path: str, meeting_obj):
         print(f"[transcription] Error triggering for meeting_id={meeting_id}: {e}")
 
 
-def _run_transcription_background(meeting_id: int, file_path: str, participants: list, speaker_timeline: list = None):
+def _run_transcription_background(
+    meeting_id: int,
+    file_path: str,
+    participants: list,
+    speaker_timeline: list = None,
+    participant_name_map: dict | None = None,
+):
     """Daemon thread — runs transcription and saves result to DB."""
     from app.database import SessionLocal
     from app import crud
@@ -320,7 +357,12 @@ def _run_transcription_background(meeting_id: int, file_path: str, participants:
         print(f"[transcription] Participants: {participants}")
         print(f"[transcription] Timeline events: {len(speaker_timeline or [])}")
 
-        result = transcribe_with_diarization(file_path, participants, speaker_timeline)
+        result = transcribe_with_diarization(
+            file_path,
+            participants,
+            speaker_timeline,
+            participant_name_map or {},
+        )
         crud.update_transcript_result(db, meeting_id, result)
         print(f"[transcription] Completed for meeting_id={meeting_id}")
 
@@ -348,10 +390,11 @@ def join_meet_bot(meet_link: str, meeting_id: int):
             context = p.chromium.launch_persistent_context(
                 user_data_dir=CHROME_PROFILE,
                 channel="chrome",
-                headless=True,
+                headless=False,
                 args=[
                     "--disable-blink-features=AutomationControlled",
-                    "--start-maximized"
+                    "--start-maximized",
+                    "--ozone-platform=x11"
                 ],
                 no_viewport=True
             )
@@ -435,6 +478,8 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 "you can't join this call",
                 "you cannot join this call",
                 "denied",
+                "no one can join a meeting unless invited",
+                "returning to home screen"
             ]
 
             print(f"[bot] Checking lobby state for meeting_id={meeting_id}...")
@@ -536,22 +581,135 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 _meeting_participants[meeting_id] = scraped
             print(f"[participants] Stored for meeting_id={meeting_id}: {scraped}")
 
-            # ─── Start active speaker tracker thread ──────────────────────
+            participant_name_map = snapshot_participant_name_map(page)
+            if participant_name_map:
+                with _participant_name_map_lock:
+                    _participant_name_map[meeting_id] = participant_name_map
+                print(f"[participants] Stored ID map for meeting_id={meeting_id}: {participant_name_map}")
+
             # ─── Start active speaker tracker setup ───────────────────────
             recording_start_time = time.time()
             print(f"[speaker-track] Started inline for meeting_id={meeting_id}")
             
             current_speaker = None
+            current_speaker_id = None
             current_start = 0.0
-            
-            ACTIVE_SPEAKER_SELECTORS = [
-                "[data-active-speaker='true'] .zWGUib",
-                "[data-active-speaker='true'] .KF4T6b",
-                ".iOzk7 .zWGUib",
-                ".NfFEac .zWGUib",
-                "[jsname='RopnMb'] .zWGUib",
-            ]
             SKIP_NAMES = {"ai bot", "bot", ""}
+            
+            def handle_speaker_event(speaker_id, name):
+                nonlocal current_speaker, current_speaker_id, current_start
+                elapsed = time.time() - recording_start_time
+                speaker_id = str(speaker_id).strip() if speaker_id else None
+                if name:
+                    name = name.strip()
+                    if name.lower() in SKIP_NAMES:
+                        name = None
+
+                if speaker_id != current_speaker_id or name != current_speaker:
+                    if current_speaker:
+                        with _timeline_lock:
+                            _speaker_timeline[meeting_id].append({
+                                "start": current_start,
+                                "end": elapsed,
+                                "speaker_id": current_speaker_id,
+                                "name": current_speaker
+                            })
+                        print(
+                            f"[speaker-track] {current_speaker_id} / {current_speaker}: "
+                            f"{current_start:.1f}s → {elapsed:.1f}s"
+                        )
+                    
+                    current_speaker = name
+                    current_speaker_id = speaker_id
+                    current_start = elapsed
+
+            page.expose_function("onSpeakerEvent", handle_speaker_event)
+
+            js_script = """
+            () => {
+                window.participantMap = {};
+                window.currentSpeakerId = null;
+                window.currentSpeakerName = null;
+
+                function updateParticipantMap() {
+                    document.querySelectorAll('[data-participant-id]').forEach(el => {
+                        const id = el.getAttribute('data-participant-id');
+                        let name = null;
+                        
+                        const nameEl = el.querySelector('[data-self-name]');
+                        if(nameEl) name = nameEl.textContent;
+                        
+                        if(!name) {
+                            const listitem = el.closest('[role="listitem"]');
+                            if(listitem) name = listitem.getAttribute('aria-label');
+                        }
+                        
+                        if(!name) name = el.innerText.split('\\n')[0].trim();
+                        
+                        if(name && name.length > 1) {
+                            window.participantMap[id] = name;
+                        }
+                    });
+                }
+
+                function resolveSpeaker(el) {
+                    const id = el.getAttribute('data-participant-id') ||
+                              (el.closest && el.closest('[data-participant-id]') ? el.closest('[data-participant-id]').getAttribute('data-participant-id') : null);
+                    const name = (id && window.participantMap[id]) || el.innerText.split('\\n')[0].trim();
+                    return { id, name };
+                }
+
+                const observer = new MutationObserver((mutations) => {
+                    updateParticipantMap();
+                    let newSpeakerId = null;
+                    let newSpeakerName = null;
+                    let speakerFound = false;
+
+                    mutations.forEach(m => {
+                        if (m.type === 'attributes' && (m.attributeName === 'class' || m.attributeName === 'data-active-speaker')) {
+                            const el = m.target;
+                            if (el.getAttribute('data-active-speaker') === 'true') {
+                                const resolved = resolveSpeaker(el);
+                                newSpeakerId = resolved.id;
+                                newSpeakerName = resolved.name;
+                                speakerFound = true;
+                            }
+                        }
+                    });
+
+                    if (speakerFound && (newSpeakerId !== window.currentSpeakerId || newSpeakerName !== window.currentSpeakerName)) {
+                        window.currentSpeakerId = newSpeakerId;
+                        window.currentSpeakerName = newSpeakerName;
+                        window.onSpeakerEvent(newSpeakerId, newSpeakerName);
+                    }
+                });
+
+                observer.observe(document.body, { 
+                    attributes: true, 
+                    childList: true, 
+                    subtree: true,
+                    attributeFilter: ['class', 'data-active-speaker']
+                });
+                
+                setInterval(() => {
+                    updateParticipantMap();
+                    const active = document.querySelector('[data-active-speaker="true"]');
+                    if (active) {
+                        const resolved = resolveSpeaker(active);
+                        if (resolved.id !== window.currentSpeakerId || resolved.name !== window.currentSpeakerName) {
+                            window.currentSpeakerId = resolved.id;
+                            window.currentSpeakerName = resolved.name;
+                            window.onSpeakerEvent(resolved.id, resolved.name);
+                        }
+                    } else if (window.currentSpeakerId || window.currentSpeakerName) {
+                        window.currentSpeakerId = null;
+                        window.currentSpeakerName = null;
+                        window.onSpeakerEvent(null, null);
+                    }
+                }, 500);
+            }
+            """
+            page.evaluate(js_script)
             
             with _timeline_lock:
                 _speaker_timeline[meeting_id] = []
@@ -587,46 +745,31 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                             merged_names = list(dict.fromkeys(existing + updated))
                             _meeting_participants[meeting_id] = merged_names
                         print(f"[participants] Updated for meeting_id={meeting_id}: {merged_names}")
+
+                    participant_name_map = snapshot_participant_name_map(page)
+                    if participant_name_map:
+                        with _participant_name_map_lock:
+                            existing_map = _participant_name_map.get(meeting_id, {})
+                            _participant_name_map[meeting_id] = {**existing_map, **participant_name_map}
+                        print(f"[participants] Updated ID map for meeting_id={meeting_id}: {participant_name_map}")
+
                     last_rescrap_time = current_time
 
                 # ── Track Active Speaker ──────────────────────────────────
-                try:
-                    active_name = None
-                    for selector in ACTIVE_SPEAKER_SELECTORS:
-                        try:
-                            el = page.locator(selector).first
-                            if el.is_visible(timeout=50):
-                                name = el.inner_text().strip()
-                                if name and name.lower() not in SKIP_NAMES:
-                                    active_name = name
-                                    break
-                        except Exception:
-                            continue
-
-                    if active_name:
-                        if active_name != current_speaker:
-                            if current_speaker and current_speaker.lower() not in SKIP_NAMES:
-                                with _timeline_lock:
-                                    _speaker_timeline[meeting_id].append({
-                                        "start": current_start,
-                                        "end": elapsed,
-                                        "name": current_speaker
-                                    })
-                                print(f"[speaker-track] {current_speaker}: {current_start:.1f}s → {elapsed:.1f}s")
-                            current_speaker = active_name
-                            current_start = elapsed
-                except Exception:
-                    pass
+                # Active speaker tracking is now handled by the injected MutationObserver JavaScript.
+                # Sleeping to prevent high CPU usage in this while True loop.
+                time.sleep(0.1)
 
                 # ── Stop signal from /stop-recording API ──────────────────
                 if stop_flag.is_set():
                     print(f"[bot] Stop signal received, leaving meeting_id={meeting_id}")
                     # Save final speaker segment
-                    if current_speaker and current_speaker.lower() not in SKIP_NAMES:
+                    if current_speaker:
                         with _timeline_lock:
                             _speaker_timeline[meeting_id].append({
                                 "start": current_start,
                                 "end": elapsed,
+                                "speaker_id": current_speaker_id,
                                 "name": current_speaker
                             })
 
@@ -673,11 +816,12 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                             print(f"Bot removed/left meeting_id={meeting_id}")
                             
                             # Save final speaker segment
-                            if current_speaker and current_speaker.lower() not in SKIP_NAMES:
+                            if current_speaker:
                                 with _timeline_lock:
                                     _speaker_timeline[meeting_id].append({
                                         "start": current_start,
                                         "end": elapsed,
+                                        "speaker_id": current_speaker_id,
                                         "name": current_speaker
                                     })
 
@@ -693,7 +837,11 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                         pass
                     last_check_removed_time = current_time
 
-                time.sleep(0.5)
+            final_participant_map = snapshot_participant_name_map(page)
+            if final_participant_map:
+                with _participant_name_map_lock:
+                    existing_map = _participant_name_map.get(meeting_id, {})
+                    _participant_name_map[meeting_id] = {**existing_map, **final_participant_map}
 
     except Exception as e:
         print("Bot execution error:", e)

@@ -72,11 +72,14 @@ def build_speaker_map(speaker_segments: list, participants: list) -> dict:
     return speaker_map
 
 
-def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: list) -> dict:
+def build_speaker_map_from_timeline(
+    speaker_segments: list,
+    speaker_timeline: list,
+    participant_name_map: dict | None = None,
+) -> dict:
     """
-    Maps diarizer speaker labels to real names using real-time
-    active speaker timeline captured from Google Meet DOM.
-    Near-perfect accuracy — Meet tells us exactly who is speaking.
+    Maps diarizer speaker labels to stable participant IDs first, then resolves
+    those IDs to display names using the cached Meet participant map.
     """
     if not speaker_timeline:
         return {}
@@ -85,9 +88,18 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
 
     speaker_name_overlap = {}
 
+    def resolve_event_key(event: dict) -> str | None:
+        speaker_id = event.get("speaker_id") or event.get("participant_id") or event.get("id")
+        if speaker_id:
+            return str(speaker_id)
+        name = event.get("name") or event.get("speaker")
+        if name:
+            return str(name)
+        return None
+
     for spk_label in unique_speakers:
         spk_segs = [s for s in speaker_segments if s["speaker"] == spk_label]
-        name_overlap = {}
+        identity_overlap = {}
 
         for spk_seg in spk_segs:
             for event in speaker_timeline:
@@ -95,16 +107,17 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
                 o_end = min(spk_seg["end"], event["end"])
                 if o_end > o_start:
                     overlap_dur = o_end - o_start
-                    name = event["name"]
-                    name_overlap[name] = name_overlap.get(name, 0) + overlap_dur
+                    event_key = resolve_event_key(event)
+                    if event_key:
+                        identity_overlap[event_key] = identity_overlap.get(event_key, 0) + overlap_dur
 
-        if name_overlap:
-            best_name = max(name_overlap, key=name_overlap.get)
+        if identity_overlap:
+            best_key = max(identity_overlap, key=identity_overlap.get)
             speaker_name_overlap[spk_label] = {
-                "name": best_name,
-                "overlap": name_overlap
+                "name": best_key,
+                "overlap": identity_overlap
             }
-            print(f"[transcriber] {spk_label} → '{best_name}' (overlaps: {name_overlap})")
+            print(f"[transcriber] {spk_label} → '{best_key}' (overlaps: {identity_overlap})")
         else:
             speaker_name_overlap[spk_label] = {"name": None, "overlap": {}}
 
@@ -124,16 +137,26 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
         best_name = speaker_name_overlap[spk_label]["name"]
         overlap_scores = speaker_name_overlap[spk_label]["overlap"]
 
-        if best_name and best_name not in used_names:
-            speaker_map[spk_label] = best_name
-            used_names.add(best_name)
+        if best_name:
+            resolved_name = best_name
+            if participant_name_map:
+                resolved_name = participant_name_map.get(best_name, resolved_name)
+            if resolved_name not in used_names:
+                speaker_map[spk_label] = resolved_name
+                used_names.add(resolved_name)
+                continue
+            if best_name not in used_names:
+                speaker_map[spk_label] = best_name
+                used_names.add(best_name)
+                continue
         else:
             sorted_names = sorted(overlap_scores, key=overlap_scores.get, reverse=True)
             assigned = False
             for name in sorted_names:
-                if name not in used_names:
-                    speaker_map[spk_label] = name
-                    used_names.add(name)
+                resolved_name = participant_name_map.get(name, name) if participant_name_map else name
+                if resolved_name not in used_names:
+                    speaker_map[spk_label] = resolved_name
+                    used_names.add(resolved_name)
                     assigned = True
                     break
             if not assigned:
@@ -293,7 +316,12 @@ def fallback_diarization(file_path: str, duration: float, participants: list = N
         return [{"start": 0, "end": duration, "speaker": "SPEAKER_00"}]
 
 
-def transcribe_with_diarization(file_path: str, participants: list = None, speaker_timeline: list = None) -> dict:
+def transcribe_with_diarization(
+    file_path: str,
+    participants: list = None,
+    speaker_timeline: list = None,
+    participant_name_map: dict | None = None,
+) -> dict:
     """
     Main entry point.
     1. Check duration
@@ -301,7 +329,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     3. Transcribe with faster-whisper
     4. Diarize: pyannote → simple_diarizer → energy fallback
     5. Normalize labels
-    6. Map speakers → names via timeline (accurate) or positional (fallback)
+    6. Map speakers → participant IDs via timeline (accurate) or positional (fallback)
     7. Return structured transcript
     """
     if not os.path.exists(file_path):
@@ -329,6 +357,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     duration = get_audio_duration(file_path)
     print(f"[transcriber] Duration: {duration:.1f}s")
     print(f"[transcriber] Participants: {participants}")
+    participant_name_map = participant_name_map or {}
     print(f"[transcriber] Timeline events: {len(speaker_timeline or [])}")
 
     if duration < 30:
@@ -521,7 +550,11 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     if speaker_timeline and len(speaker_timeline) > 0:
         # ✅ Real-time DOM tracking — ~90-95% accurate
         print(f"[transcriber] Using real-time timeline mapping ({len(speaker_timeline)} events)")
-        speaker_map = build_speaker_map_from_timeline(speaker_segments, speaker_timeline)
+        speaker_map = build_speaker_map_from_timeline(
+            speaker_segments,
+            speaker_timeline,
+            participant_name_map=participant_name_map,
+        )
         # Fill any unmapped speakers with participants list
         for i, label in enumerate(unique_labels if speaker_segments else ["SPEAKER_00"]):
             normalized = label_map.get(label, label) if 'label_map' in dir() else label
