@@ -121,7 +121,7 @@ def scrape_participants_from_page(page) -> list:
         "option", "settings", "audio", "video", "camera", "keyboard",
         "arrow", "others", "might", "still", "see", "your", "full",
         "frame_person", "more_vert", "videocam", "mic", "call_end",
-        "ai bot", "bot"
+        "ai bot", "bot","show in a tile"
     ]
 
     def is_valid_name(text: str) -> bool:
@@ -159,6 +159,8 @@ def scrape_participants_from_page(page) -> list:
 
         # Try selectors in order — best ones first
         selectors = [
+            ".cxdMu",
+            ".KV1GEc",
             ".zWGUib",
             ".KF4T6b",
             "[data-participant-id] [data-self-name]",
@@ -348,10 +350,11 @@ def join_meet_bot(meet_link: str, meeting_id: int):
             context = p.chromium.launch_persistent_context(
                 user_data_dir=CHROME_PROFILE,
                 channel="chrome",
-                headless=True,
+                headless=False,
                 args=[
                     "--disable-blink-features=AutomationControlled",
-                    "--start-maximized"
+                    "--start-maximized",
+                    "--ozone-platform=x11"
                 ],
                 no_viewport=True
             )
@@ -435,6 +438,8 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 "you can't join this call",
                 "you cannot join this call",
                 "denied",
+                "no one can join a meeting unless invited",
+                "returning to home screen"
             ]
 
             print(f"[bot] Checking lobby state for meeting_id={meeting_id}...")
@@ -545,6 +550,8 @@ def join_meet_bot(meet_link: str, meeting_id: int):
             current_start = 0.0
             
             ACTIVE_SPEAKER_SELECTORS = [
+                "[data-active-speaker='true'] .cxdMu",
+                "[data-active-speaker='true'] .KV1GEc",
                 "[data-active-speaker='true'] .zWGUib",
                 "[data-active-speaker='true'] .KF4T6b",
                 ".iOzk7 .zWGUib",
@@ -693,7 +700,7 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                         pass
                     last_check_removed_time = current_time
 
-                time.sleep(0.5)
+                time.sleep(0.1)
 
     except Exception as e:
         print("Bot execution error:", e)

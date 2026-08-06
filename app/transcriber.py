@@ -347,7 +347,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     print("[transcriber] Loading Whisper model...")
     from faster_whisper import WhisperModel
     compute_type = "float16" if device == "cuda" else "int8"
-    model = WhisperModel("medium", device=device, compute_type=compute_type)
+    model = WhisperModel("large-v3", device=device, compute_type=compute_type)
 
     # ── Language detection ────────────────────────────────────────────────────
     print("[transcriber] Detecting language...")
@@ -424,17 +424,22 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
         print('hf_token------->',hf_token)
         if not hf_token:
             raise ValueError("HUGGINGFACE_TOKEN not set")
+            
+        os.environ["HF_TOKEN"] = hf_token
 
         from pyannote.audio import Pipeline
         pipeline = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1",
+            "pyannote/speaker-diarization-community-1",
             token=hf_token
         )
 
         diarization = pipeline(file_path, num_speakers=num_spk)
 
-        # Handle Pyannote v4 vs v3 output formats
-        if hasattr(diarization, "speaker_diarization"):
+        # Handle Pyannote v4 vs v3 output formats, prioritizing exclusive diarization
+        if hasattr(diarization, "exclusive_speaker_diarization"):
+            print("[transcriber] Using exclusive diarization from community-1 model")
+            diarization_annotation = diarization.exclusive_speaker_diarization
+        elif hasattr(diarization, "speaker_diarization"):
             diarization_annotation = diarization.speaker_diarization
         else:
             diarization_annotation = diarization
