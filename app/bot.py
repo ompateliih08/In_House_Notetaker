@@ -164,13 +164,13 @@ def scrape_participants_from_page(page) -> list:
 
         # Try selectors in order — best ones first
         selectors = [
+            "[data-participant-id] [data-self-name]",
+            "[data-requested-participant-id] span",
+            "div[role='listitem'] span[jsname]",
             ".cxdMu",
             ".KV1GEc",
             ".zWGUib",
             ".KF4T6b",
-            "[data-participant-id] [data-self-name]",
-            "[data-requested-participant-id] span",
-            "div[role='listitem'] span[jsname]",
         ]
 
         for selector in selectors:
@@ -299,6 +299,11 @@ def _trigger_transcription(meeting_id: int, file_path: str, meeting_obj):
         with _timeline_lock:
             speaker_timeline = _speaker_timeline.pop(meeting_id, [])
         print(f"[transcription] Speaker timeline events: {len(speaker_timeline)}")
+        if not speaker_timeline:
+            print(
+                "[transcription] WARNING: speaker timeline is empty. "
+                "The bot did not observe active-speaker changes, so transcript speaker mapping will fall back."
+            )
 
         # ── Fallback to calendar API if scraping got nothing ──────────────
         if not participants:
@@ -630,6 +635,26 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 window.participantMap = {};
                 window.currentSpeakerId = null;
                 window.currentSpeakerName = null;
+                window.tileBaselineStyles = {};
+                window.tileSpeakerScores = {};
+
+                const STYLE_PROPS = [
+                    'boxShadow',
+                    'outline',
+                    'outlineColor',
+                    'outlineWidth',
+                    'outlineStyle',
+                    'borderColor',
+                    'borderWidth',
+                    'borderStyle',
+                    'filter',
+                    'transform',
+                    'backgroundColor'
+                ];
+                const SPEAKER_SCORE_THRESHOLD = 2;
+                let baselineReady = false;
+                let lastSpeakerChangeAt = 0;
+                let lastMutedCycles = 0;
 
                 function updateParticipantMap() {
                     document.querySelectorAll('[data-participant-id]').forEach(el => {
@@ -652,35 +677,113 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                     });
                 }
 
+                function getTileRoot(el) {
+                    if (!el) return null;
+                    if (el.matches && el.matches('[data-participant-id]')) return el;
+                    if (el.closest) {
+                        const root = el.closest('[data-participant-id]');
+                        if (root) return root;
+                    }
+                    return el;
+                }
+
+                function collectTiles() {
+                    const seen = new Map();
+                    document.querySelectorAll('[data-participant-id]').forEach(el => {
+                        const root = getTileRoot(el);
+                        const id = root && root.getAttribute ? root.getAttribute('data-participant-id') : null;
+                        if (id && !seen.has(id)) {
+                            seen.set(id, root);
+                        }
+                    });
+                    return Array.from(seen.entries()).map(([id, el]) => ({ id, el }));
+                }
+
                 function resolveSpeaker(el) {
-                    const id = el.getAttribute('data-participant-id') ||
-                              (el.closest && el.closest('[data-participant-id]') ? el.closest('[data-participant-id]').getAttribute('data-participant-id') : null);
-                    const name = (id && window.participantMap[id]) || el.innerText.split('\\n')[0].trim();
+                    const root = getTileRoot(el);
+                    const id = root && root.getAttribute ? root.getAttribute('data-participant-id') : null;
+                    const name = (id && window.participantMap[id]) || (root && root.innerText ? root.innerText.split('\\n')[0].trim() : '');
                     return { id, name };
                 }
 
-                const observer = new MutationObserver((mutations) => {
-                    updateParticipantMap();
-                    let newSpeakerId = null;
-                    let newSpeakerName = null;
-                    let speakerFound = false;
+                function captureStyle(el) {
+                    const s = window.getComputedStyle(el);
+                    const snapshot = {};
+                    STYLE_PROPS.forEach(prop => {
+                        snapshot[prop] = s[prop];
+                    });
+                    return snapshot;
+                }
 
-                    mutations.forEach(m => {
-                        if (m.type === 'attributes' && (m.attributeName === 'class' || m.attributeName === 'data-active-speaker')) {
-                            const el = m.target;
-                            if (el.getAttribute('data-active-speaker') === 'true') {
-                                const resolved = resolveSpeaker(el);
-                                newSpeakerId = resolved.id;
-                                newSpeakerName = resolved.name;
-                                speakerFound = true;
-                            }
+                function styleDiffScore(base, current) {
+                    if (!base || !current) return 0;
+                    let score = 0;
+                    STYLE_PROPS.forEach(prop => {
+                        if ((base[prop] || '') !== (current[prop] || '')) {
+                            score += 1;
+                        }
+                    });
+                    return score;
+                }
+
+                function ensureBaseline() {
+                    const tiles = collectTiles();
+                    if (!tiles.length) return false;
+
+                    let changed = false;
+                    tiles.forEach(({ id, el }) => {
+                        if (!window.tileBaselineStyles[id] && el) {
+                            window.tileBaselineStyles[id] = captureStyle(el);
+                            changed = true;
                         }
                     });
 
-                    if (speakerFound && (newSpeakerId !== window.currentSpeakerId || newSpeakerName !== window.currentSpeakerName)) {
-                        window.currentSpeakerId = newSpeakerId;
-                        window.currentSpeakerName = newSpeakerName;
-                        window.onSpeakerEvent(newSpeakerId, newSpeakerName);
+                    if (Object.keys(window.tileBaselineStyles).length) {
+                        baselineReady = true;
+                    }
+                    return changed;
+                }
+
+                function findActiveSpeaker() {
+                    const tiles = collectTiles();
+                    let best = null;
+
+                    tiles.forEach(({ id, el }) => {
+                        if (!id || !el) return;
+                        const currentStyle = captureStyle(el);
+                        const baseStyle = window.tileBaselineStyles[id] || currentStyle;
+                        const score = styleDiffScore(baseStyle, currentStyle);
+                        window.tileSpeakerScores[id] = score;
+
+                        if (!best || score > best.score) {
+                            best = {
+                                id,
+                                name: resolveSpeaker(el).name,
+                                score
+                            };
+                        }
+                    });
+
+                    if (!best || best.score < SPEAKER_SCORE_THRESHOLD) {
+                        return null;
+                    }
+
+                    return best;
+                }
+
+                const observer = new MutationObserver(() => {
+                    updateParticipantMap();
+                    ensureBaseline();
+
+                    const active = findActiveSpeaker();
+                    if (active) {
+                        lastMutedCycles = 0;
+                        if (active.id !== window.currentSpeakerId || active.name !== window.currentSpeakerName) {
+                            window.currentSpeakerId = active.id;
+                            window.currentSpeakerName = active.name;
+                            lastSpeakerChangeAt = Date.now();
+                            window.onSpeakerEvent(active.id, active.name);
+                        }
                     }
                 });
 
@@ -688,23 +791,29 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                     attributes: true, 
                     childList: true, 
                     subtree: true,
-                    attributeFilter: ['class', 'data-active-speaker']
+                    attributeFilter: ['class', 'style', 'aria-label']
                 });
                 
                 setInterval(() => {
                     updateParticipantMap();
-                    const active = document.querySelector('[data-active-speaker="true"]');
+                    ensureBaseline();
+
+                    const active = findActiveSpeaker();
                     if (active) {
-                        const resolved = resolveSpeaker(active);
-                        if (resolved.id !== window.currentSpeakerId || resolved.name !== window.currentSpeakerName) {
-                            window.currentSpeakerId = resolved.id;
-                            window.currentSpeakerName = resolved.name;
-                            window.onSpeakerEvent(resolved.id, resolved.name);
+                        lastMutedCycles = 0;
+                        if (active.id !== window.currentSpeakerId || active.name !== window.currentSpeakerName) {
+                            window.currentSpeakerId = active.id;
+                            window.currentSpeakerName = active.name;
+                            lastSpeakerChangeAt = Date.now();
+                            window.onSpeakerEvent(active.id, active.name);
                         }
-                    } else if (window.currentSpeakerId || window.currentSpeakerName) {
-                        window.currentSpeakerId = null;
-                        window.currentSpeakerName = null;
-                        window.onSpeakerEvent(null, null);
+                    } else {
+                        lastMutedCycles += 1;
+                        if (lastMutedCycles >= 4 && (window.currentSpeakerId || window.currentSpeakerName)) {
+                            window.currentSpeakerId = null;
+                            window.currentSpeakerName = null;
+                            window.onSpeakerEvent(null, null);
+                        }
                     }
                 }, 500);
             }

@@ -458,14 +458,11 @@ def transcribe_with_diarization(
             "pyannote/speaker-diarization-community-1",
         )
         hf_token = os.environ.get("HUGGINGFACE_TOKEN")
-        pyannoteai_token = os.environ.get("PYANNOTEAI_API_KEY")
-        pipeline_token = pyannoteai_token if "precision-2" in pipeline_name else hf_token
-
-        if not pipeline_token:
+        if not hf_token:
             raise ValueError("No pyannote token available")
 
         from pyannote.audio import Pipeline
-        pipeline = Pipeline.from_pretrained(pipeline_name, token=pipeline_token)
+        pipeline = Pipeline.from_pretrained(pipeline_name, token=hf_token)
 
         try:
             pipeline.to(device)
@@ -562,7 +559,6 @@ def transcribe_with_diarization(
 
     # ── Speaker-to-name mapping ───────────────────────────────────────────────
     if speaker_timeline and len(speaker_timeline) > 0:
-        # ✅ Real-time DOM tracking — ~90-95% accurate
         print(f"[transcriber] Using real-time timeline mapping ({len(speaker_timeline)} events)")
         speaker_map = build_speaker_map_from_timeline(
             speaker_segments,
