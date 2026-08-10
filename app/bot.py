@@ -216,6 +216,244 @@ def snapshot_participant_name_map(page) -> dict:
     return {}
 
 
+def enable_live_captions(page) -> bool:
+    """
+    Try to turn on Google Meet live captions. Captions are the best free source
+    of speaker-attributed text we can use from the browser itself.
+    """
+    button_candidates = [
+        "button[aria-label*='captions' i]",
+        "button[title*='captions' i]",
+        "button:has-text('Turn on captions')",
+        "button:has-text('Captions')",
+        "[aria-label*='captions' i]",
+    ]
+
+    for selector in button_candidates:
+        try:
+            btn = page.locator(selector).first
+            if btn.is_visible(timeout=1500):
+                btn.click()
+                print(f"[captions] Enabled captions using selector: {selector}")
+                return True
+        except Exception:
+            continue
+
+    print("[captions] Could not find a captions button")
+    return False
+
+
+def inject_caption_tracker(page, meeting_id: int, recording_start_time: float):
+    """
+    Install a captions-first speaker tracker in the Meet page.
+
+    This uses the live captions panel as the primary source of speaker turns.
+    If captions are not available, the JS falls back to the existing speaker
+    event callback without fabricating any labels.
+    """
+    current_state = {
+        "speaker": None,
+        "start": 0.0,
+    }
+
+    skip_names = {"ai bot", "bot", "you", "me", ""}
+
+    def handle_speaker_event(speaker_id, name):
+        nonlocal current_state
+        elapsed = time.time() - recording_start_time
+        speaker_id = str(speaker_id).strip() if speaker_id else None
+        name = str(name).strip() if name else None
+        if name and name.lower() in skip_names:
+            name = None
+
+        speaker_label = speaker_id or name
+        if not speaker_label:
+            return
+
+        if current_state["speaker"] and current_state["speaker"] != speaker_label:
+            with _timeline_lock:
+                timeline = _speaker_timeline.setdefault(meeting_id, [])
+                timeline.append({
+                    "start": current_state["start"],
+                    "end": elapsed,
+                    "speaker_id": current_state["speaker"],
+                    "name": current_state["speaker"],
+                })
+            print(
+                f"[speaker-track] {current_state['speaker']}: "
+                f"{current_state['start']:.1f}s → {elapsed:.1f}s"
+            )
+
+        if current_state["speaker"] != speaker_label:
+            current_state = {
+                "speaker": speaker_label,
+                "start": elapsed,
+            }
+
+    def finalize_current_speaker():
+        elapsed = time.time() - recording_start_time
+        if current_state["speaker"]:
+            with _timeline_lock:
+                timeline = _speaker_timeline.setdefault(meeting_id, [])
+                timeline.append({
+                    "start": current_state["start"],
+                    "end": elapsed,
+                    "speaker_id": current_state["speaker"],
+                    "name": current_state["speaker"],
+                })
+            print(
+                f"[speaker-track] {current_state['speaker']}: "
+                f"{current_state['start']:.1f}s → {elapsed:.1f}s"
+            )
+
+    page.expose_function("onSpeakerEvent", handle_speaker_event)
+    page.expose_function("finalizeSpeakerEvent", finalize_current_speaker)
+
+    js_script = """
+    () => {
+        window.participantMap = window.participantMap || {};
+        window.currentSpeakerId = null;
+        window.currentSpeakerName = null;
+        window.captionTrackerReady = true;
+        window.captionLastSpeaker = null;
+        window.captionLastText = '';
+        window.captionSilenceCycles = 0;
+        window.captionStableCycles = 0;
+        window.tileBaselineStyles = window.tileBaselineStyles || {};
+        window.tileSpeakerScores = window.tileSpeakerScores || {};
+
+        const SPEAKER_SKIP = new Set(['ai bot', 'bot', 'you', 'me', '']);
+        const CAPTION_SELECTORS = [
+            '[role="region"][aria-label*="Captions" i]',
+            '[aria-label*="captions" i]',
+            '[data-tooltip-id*="captions" i]'
+        ];
+
+        function normalizeText(value) {
+            return (value || '').replace(/\\s+/g, ' ').trim();
+        }
+
+        function findCaptionRegion() {
+            for (const selector of CAPTION_SELECTORS) {
+                const node = document.querySelector(selector);
+                if (node) return node;
+            }
+            return null;
+        }
+
+        function parseCaptionRegion(region) {
+            if (!region) return null;
+
+            const text = normalizeText(region.innerText);
+            if (!text || text.length < 2) return null;
+            if (/^captions?$/i.test(text)) return null;
+
+            const lines = region.innerText
+                .split(/\\n+/)
+                .map(normalizeText)
+                .filter(Boolean);
+
+            if (!lines.length) return null;
+
+            let speaker = null;
+            let captionText = null;
+
+            if (lines.length >= 2) {
+                speaker = lines[0];
+                captionText = lines.slice(1).join(' ').trim();
+            } else {
+                speaker = lines[0];
+            }
+
+            const speakerEl = region.querySelector('span');
+            if (speakerEl && normalizeText(speakerEl.textContent)) {
+                speaker = normalizeText(speakerEl.textContent);
+            }
+
+            const divs = Array.from(region.querySelectorAll('div'));
+            const candidateText = divs
+                .map(div => normalizeText(div.textContent))
+                .filter(Boolean)
+                .filter(t => !/^captions?$/i.test(t))
+                .filter(t => t.toLowerCase() !== speaker?.toLowerCase());
+
+            if (!captionText && candidateText.length) {
+                captionText = candidateText[candidateText.length - 1];
+            }
+
+            speaker = normalizeText(speaker);
+            captionText = normalizeText(captionText);
+
+            if (!speaker || SPEAKER_SKIP.has(speaker.toLowerCase())) {
+                return null;
+            }
+
+            return { speaker, captionText, rawText: text };
+        }
+
+        function emitSpeakerTurn(speaker, captionText) {
+            if (!window.onSpeakerEvent) return;
+            window.onSpeakerEvent(speaker, speaker);
+            window.captionLastSpeaker = speaker;
+            window.captionLastText = captionText || '';
+        }
+
+        function pollCaptions() {
+            const region = findCaptionRegion();
+            const parsed = parseCaptionRegion(region);
+
+            if (!parsed) {
+                window.captionSilenceCycles += 1;
+                if (window.captionSilenceCycles >= 4 && window.captionLastSpeaker) {
+                    window.captionLastSpeaker = null;
+                    window.captionLastText = '';
+                    window.currentSpeakerId = null;
+                    window.currentSpeakerName = null;
+                    if (window.onSpeakerEvent) {
+                        window.onSpeakerEvent(null, null);
+                    }
+                }
+                return;
+            }
+
+            window.captionSilenceCycles = 0;
+
+            const speaker = parsed.speaker;
+            const captionText = parsed.captionText;
+
+            if (speaker && speaker !== window.captionLastSpeaker) {
+                window.currentSpeakerId = speaker;
+                window.currentSpeakerName = speaker;
+                emitSpeakerTurn(speaker, captionText);
+                window.captionStableCycles = 0;
+                return;
+            }
+
+            if (speaker && captionText !== window.captionLastText) {
+                window.captionStableCycles += 1;
+                window.captionLastText = captionText;
+            }
+        }
+
+        const observer = new MutationObserver(() => {
+            pollCaptions();
+        });
+
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ['class', 'style', 'aria-label']
+        });
+
+        setInterval(pollCaptions, 400);
+        pollCaptions();
+    }
+    """
+    page.evaluate(js_script)
+
+
 # ─── Active speaker tracker ───────────────────────────────────────────────────
 
 # ─── Transcription helpers ────────────────────────────────────────────────────
@@ -592,233 +830,13 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                     _participant_name_map[meeting_id] = participant_name_map
                 print(f"[participants] Stored ID map for meeting_id={meeting_id}: {participant_name_map}")
 
-            # ─── Start active speaker tracker setup ───────────────────────
+            # ─── Turn on captions + start speaker tracker ────────────────
+            captions_enabled = enable_live_captions(page)
+            print(f"[captions] Enabled for meeting_id={meeting_id}: {captions_enabled}")
+
             recording_start_time = time.time()
-            print(f"[speaker-track] Started inline for meeting_id={meeting_id}")
-            
-            current_speaker = None
-            current_speaker_id = None
-            current_start = 0.0
-            SKIP_NAMES = {"ai bot", "bot", ""}
-            
-            def handle_speaker_event(speaker_id, name):
-                nonlocal current_speaker, current_speaker_id, current_start
-                elapsed = time.time() - recording_start_time
-                speaker_id = str(speaker_id).strip() if speaker_id else None
-                if name:
-                    name = name.strip()
-                    if name.lower() in SKIP_NAMES:
-                        name = None
-
-                if speaker_id != current_speaker_id or name != current_speaker:
-                    if current_speaker:
-                        with _timeline_lock:
-                            _speaker_timeline[meeting_id].append({
-                                "start": current_start,
-                                "end": elapsed,
-                                "speaker_id": current_speaker_id,
-                                "name": current_speaker
-                            })
-                        print(
-                            f"[speaker-track] {current_speaker_id} / {current_speaker}: "
-                            f"{current_start:.1f}s → {elapsed:.1f}s"
-                        )
-                    
-                    current_speaker = name
-                    current_speaker_id = speaker_id
-                    current_start = elapsed
-
-            page.expose_function("onSpeakerEvent", handle_speaker_event)
-
-            js_script = """
-            () => {
-                window.participantMap = {};
-                window.currentSpeakerId = null;
-                window.currentSpeakerName = null;
-                window.tileBaselineStyles = {};
-                window.tileSpeakerScores = {};
-
-                const STYLE_PROPS = [
-                    'boxShadow',
-                    'outline',
-                    'outlineColor',
-                    'outlineWidth',
-                    'outlineStyle',
-                    'borderColor',
-                    'borderWidth',
-                    'borderStyle',
-                    'filter',
-                    'transform',
-                    'backgroundColor'
-                ];
-                const SPEAKER_SCORE_THRESHOLD = 2;
-                let baselineReady = false;
-                let lastSpeakerChangeAt = 0;
-                let lastMutedCycles = 0;
-
-                function updateParticipantMap() {
-                    document.querySelectorAll('[data-participant-id]').forEach(el => {
-                        const id = el.getAttribute('data-participant-id');
-                        let name = null;
-                        
-                        const nameEl = el.querySelector('[data-self-name]');
-                        if(nameEl) name = nameEl.textContent;
-                        
-                        if(!name) {
-                            const listitem = el.closest('[role="listitem"]');
-                            if(listitem) name = listitem.getAttribute('aria-label');
-                        }
-                        
-                        if(!name) name = el.innerText.split('\\n')[0].trim();
-                        
-                        if(name && name.length > 1) {
-                            window.participantMap[id] = name;
-                        }
-                    });
-                }
-
-                function getTileRoot(el) {
-                    if (!el) return null;
-                    if (el.matches && el.matches('[data-participant-id]')) return el;
-                    if (el.closest) {
-                        const root = el.closest('[data-participant-id]');
-                        if (root) return root;
-                    }
-                    return el;
-                }
-
-                function collectTiles() {
-                    const seen = new Map();
-                    document.querySelectorAll('[data-participant-id]').forEach(el => {
-                        const root = getTileRoot(el);
-                        const id = root && root.getAttribute ? root.getAttribute('data-participant-id') : null;
-                        if (id && !seen.has(id)) {
-                            seen.set(id, root);
-                        }
-                    });
-                    return Array.from(seen.entries()).map(([id, el]) => ({ id, el }));
-                }
-
-                function resolveSpeaker(el) {
-                    const root = getTileRoot(el);
-                    const id = root && root.getAttribute ? root.getAttribute('data-participant-id') : null;
-                    const name = (id && window.participantMap[id]) || (root && root.innerText ? root.innerText.split('\\n')[0].trim() : '');
-                    return { id, name };
-                }
-
-                function captureStyle(el) {
-                    const s = window.getComputedStyle(el);
-                    const snapshot = {};
-                    STYLE_PROPS.forEach(prop => {
-                        snapshot[prop] = s[prop];
-                    });
-                    return snapshot;
-                }
-
-                function styleDiffScore(base, current) {
-                    if (!base || !current) return 0;
-                    let score = 0;
-                    STYLE_PROPS.forEach(prop => {
-                        if ((base[prop] || '') !== (current[prop] || '')) {
-                            score += 1;
-                        }
-                    });
-                    return score;
-                }
-
-                function ensureBaseline() {
-                    const tiles = collectTiles();
-                    if (!tiles.length) return false;
-
-                    let changed = false;
-                    tiles.forEach(({ id, el }) => {
-                        if (!window.tileBaselineStyles[id] && el) {
-                            window.tileBaselineStyles[id] = captureStyle(el);
-                            changed = true;
-                        }
-                    });
-
-                    if (Object.keys(window.tileBaselineStyles).length) {
-                        baselineReady = true;
-                    }
-                    return changed;
-                }
-
-                function findActiveSpeaker() {
-                    const tiles = collectTiles();
-                    let best = null;
-
-                    tiles.forEach(({ id, el }) => {
-                        if (!id || !el) return;
-                        const currentStyle = captureStyle(el);
-                        const baseStyle = window.tileBaselineStyles[id] || currentStyle;
-                        const score = styleDiffScore(baseStyle, currentStyle);
-                        window.tileSpeakerScores[id] = score;
-
-                        if (!best || score > best.score) {
-                            best = {
-                                id,
-                                name: resolveSpeaker(el).name,
-                                score
-                            };
-                        }
-                    });
-
-                    if (!best || best.score < SPEAKER_SCORE_THRESHOLD) {
-                        return null;
-                    }
-
-                    return best;
-                }
-
-                const observer = new MutationObserver(() => {
-                    updateParticipantMap();
-                    ensureBaseline();
-
-                    const active = findActiveSpeaker();
-                    if (active) {
-                        lastMutedCycles = 0;
-                        if (active.id !== window.currentSpeakerId || active.name !== window.currentSpeakerName) {
-                            window.currentSpeakerId = active.id;
-                            window.currentSpeakerName = active.name;
-                            lastSpeakerChangeAt = Date.now();
-                            window.onSpeakerEvent(active.id, active.name);
-                        }
-                    }
-                });
-
-                observer.observe(document.body, { 
-                    attributes: true, 
-                    childList: true, 
-                    subtree: true,
-                    attributeFilter: ['class', 'style', 'aria-label']
-                });
-                
-                setInterval(() => {
-                    updateParticipantMap();
-                    ensureBaseline();
-
-                    const active = findActiveSpeaker();
-                    if (active) {
-                        lastMutedCycles = 0;
-                        if (active.id !== window.currentSpeakerId || active.name !== window.currentSpeakerName) {
-                            window.currentSpeakerId = active.id;
-                            window.currentSpeakerName = active.name;
-                            lastSpeakerChangeAt = Date.now();
-                            window.onSpeakerEvent(active.id, active.name);
-                        }
-                    } else {
-                        lastMutedCycles += 1;
-                        if (lastMutedCycles >= 4 && (window.currentSpeakerId || window.currentSpeakerName)) {
-                            window.currentSpeakerId = null;
-                            window.currentSpeakerName = null;
-                            window.onSpeakerEvent(null, null);
-                        }
-                    }
-                }, 500);
-            }
-            """
-            page.evaluate(js_script)
+            print(f"[speaker-track] Captions tracker started for meeting_id={meeting_id}")
+            inject_caption_tracker(page, meeting_id, recording_start_time)
             
             with _timeline_lock:
                 _speaker_timeline[meeting_id] = []
@@ -872,15 +890,10 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 # ── Stop signal from /stop-recording API ──────────────────
                 if stop_flag.is_set():
                     print(f"[bot] Stop signal received, leaving meeting_id={meeting_id}")
-                    # Save final speaker segment
-                    if current_speaker:
-                        with _timeline_lock:
-                            _speaker_timeline[meeting_id].append({
-                                "start": current_start,
-                                "end": elapsed,
-                                "speaker_id": current_speaker_id,
-                                "name": current_speaker
-                            })
+                    try:
+                        page.evaluate("() => window.finalizeSpeakerEvent ? window.finalizeSpeakerEvent() : null")
+                    except Exception:
+                        pass
 
                     db_proc = SessionLocal()
                     try:
@@ -923,16 +936,10 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                         page_text = page.locator("body").inner_text().lower()
                         if any(text in page_text for text in removed_texts):
                             print(f"Bot removed/left meeting_id={meeting_id}")
-                            
-                            # Save final speaker segment
-                            if current_speaker:
-                                with _timeline_lock:
-                                    _speaker_timeline[meeting_id].append({
-                                        "start": current_start,
-                                        "end": elapsed,
-                                        "speaker_id": current_speaker_id,
-                                        "name": current_speaker
-                                    })
+                            try:
+                                page.evaluate("() => window.finalizeSpeakerEvent ? window.finalizeSpeakerEvent() : null")
+                            except Exception:
+                                pass
 
                             db_proc2 = SessionLocal()
                             try:

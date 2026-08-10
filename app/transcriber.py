@@ -286,7 +286,7 @@ def fallback_diarization(file_path: str, duration: float, participants: list = N
         audio = AudioSegment.from_file(file_path)
         non_silent = detect_nonsilent(
             audio,
-            min_silence_len=800,
+            min_silence_len=600,
             silence_thresh=audio.dBFS - 16
         )
 
