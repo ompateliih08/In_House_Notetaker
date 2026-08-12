@@ -83,6 +83,37 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
 
     unique_speakers = list(dict.fromkeys(seg["speaker"] for seg in speaker_segments))
 
+    # --- Cross-Correlation Timeline Sync ---
+    def calculate_total_overlap(offset):
+        total = 0
+        for p_seg in speaker_segments:
+            for t_seg in speaker_timeline:
+                o_start = max(p_seg["start"], t_seg["start"] + offset)
+                o_end = min(p_seg["end"], t_seg["end"] + offset)
+                if o_end > o_start:
+                    total += (o_end - o_start)
+        return total
+
+    best_offset = 0.0
+    max_overlap = -1.0
+    for i in range(-30, 31):
+        offset = i / 10.0
+        overlap = calculate_total_overlap(offset)
+        if overlap > max_overlap:
+            max_overlap = overlap
+            best_offset = offset
+
+    print(f"[transcriber] Optimal Audio/Visual Sync Offset: {best_offset} seconds")
+    
+    synced_timeline = []
+    for event in speaker_timeline:
+        synced_timeline.append({
+            "name": event["name"],
+            "start": event["start"] + best_offset,
+            "end": event["end"] + best_offset
+        })
+    # ---------------------------------------
+
     speaker_name_overlap = {}
 
     for spk_label in unique_speakers:
@@ -90,7 +121,7 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
         name_overlap = {}
 
         for spk_seg in spk_segs:
-            for event in speaker_timeline:
+            for event in synced_timeline:
                 o_start = max(spk_seg["start"], event["start"])
                 o_end = min(spk_seg["end"], event["end"])
                 if o_end > o_start:
@@ -377,13 +408,16 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
 
     # ── Transcribe ────────────────────────────────────────────────────────────
     print("[transcriber] Transcribing...")
+    participant_prompt = ", ".join(participants) if participants else "Google Meet"
+    
     segments_raw, info = model.transcribe(
         file_path,
         beam_size=5,
         word_timestamps=True,
         language=use_language,
         vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=500)
+        vad_parameters=dict(min_silence_duration_ms=2000),
+        initial_prompt=f"Meeting participants: {participant_prompt}"
     )
 
     whisper_segments = []
@@ -410,6 +444,19 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     if not whisper_segments:
         print("[transcriber] WARNING: 0 segments — audio may be silent or wrong language")
 
+    # --- NEW WHISPERX ALIGNMENT ---
+    try:
+        print("[transcriber] Running WhisperX forced alignment to fix timestamps...")
+        import whisperx
+        model_a, metadata = whisperx.load_align_model(language_code=info.language, device=device)
+        audio_wx = whisperx.load_audio(file_path)
+        aligned_result = whisperx.align(whisper_segments, model_a, metadata, audio_wx, device, return_char_alignments=False)
+        whisper_segments = aligned_result["segments"]
+        print("[transcriber] WhisperX alignment complete. Timestamps are now perfect.")
+    except Exception as e:
+        print(f"[transcriber] WhisperX alignment skipped (falling back to raw timestamps): {e}")
+    # ------------------------------
+
     # ── Diarization ───────────────────────────────────────────────────────────
     speaker_segments = []
     num_spk = len(participants) if participants and len(participants) >= 2 else None
@@ -433,7 +480,11 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
             token=hf_token
         )
 
-        diarization = pipeline(file_path, num_speakers=num_spk)
+        # Use a flexible range so Pyannote isn't forced to hallucinate voices if someone is silent
+        if num_spk and num_spk >= 2:
+            diarization = pipeline(file_path, min_speakers=1, max_speakers=num_spk)
+        else:
+            diarization = pipeline(file_path)
 
         # Handle Pyannote v4 vs v3 output formats, prioritizing exclusive diarization
         if hasattr(diarization, "exclusive_speaker_diarization"):

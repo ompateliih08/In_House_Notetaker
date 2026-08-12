@@ -16,3 +16,4 @@ simple-diarizer
 pydub
 soundfile
 alembic
+git+https://github.com/m-bain/whisperX.git

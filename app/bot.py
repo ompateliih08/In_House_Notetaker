@@ -513,6 +513,7 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 db_live.close()
 
             # ─── Start recording ──────────────────────────────────────────
+            recording_start_time = time.time()
             file_path = start_audio_recording(meeting_id)
 
             db = SessionLocal()
@@ -541,24 +542,111 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 _meeting_participants[meeting_id] = scraped
             print(f"[participants] Stored for meeting_id={meeting_id}: {scraped}")
 
-            # ─── Start active speaker tracker thread ──────────────────────
             # ─── Start active speaker tracker setup ───────────────────────
-            recording_start_time = time.time()
             print(f"[speaker-track] Started inline for meeting_id={meeting_id}")
             
             current_speaker = None
             current_start = 0.0
-            
-            ACTIVE_SPEAKER_SELECTORS = [
-                "[data-active-speaker='true'] .cxdMu",
-                "[data-active-speaker='true'] .KV1GEc",
-                "[data-active-speaker='true'] .zWGUib",
-                "[data-active-speaker='true'] .KF4T6b",
-                ".iOzk7 .zWGUib",
-                ".NfFEac .zWGUib",
-                "[jsname='RopnMb'] .zWGUib",
-            ]
             SKIP_NAMES = {"ai bot", "bot", ""}
+            
+            def handle_speaker_event(name):
+                nonlocal current_speaker, current_start
+                elapsed = time.time() - recording_start_time
+                if name:
+                    name = name.strip()
+                    if name.lower() in SKIP_NAMES:
+                        name = None
+
+                if name != current_speaker:
+                    if current_speaker:
+                        with _timeline_lock:
+                            _speaker_timeline[meeting_id].append({
+                                "start": current_start,
+                                "end": elapsed,
+                                "name": current_speaker
+                            })
+                        print(f"[speaker-track] {current_speaker}: {current_start:.1f}s → {elapsed:.1f}s")
+                    
+                    current_speaker = name
+                    current_start = elapsed
+
+            page.expose_function("onSpeakerEvent", handle_speaker_event)
+
+            js_script = """
+            () => {
+                window.participantMap = {};
+                window.currentSpeakerName = null;
+
+                function updateParticipantMap() {
+                    document.querySelectorAll('[data-participant-id]').forEach(el => {
+                        const id = el.getAttribute('data-participant-id');
+                        let name = null;
+                        
+                        const nameEl = el.querySelector('[data-self-name]');
+                        if(nameEl) name = nameEl.textContent;
+                        
+                        if(!name) {
+                            const listitem = el.closest('[role="listitem"]');
+                            if(listitem) name = listitem.getAttribute('aria-label');
+                        }
+                        
+                        if(!name) name = el.innerText.split('\\n')[0].trim();
+                        
+                        if(name && name.length > 1) {
+                            window.participantMap[id] = name;
+                        }
+                    });
+                }
+
+                const observer = new MutationObserver((mutations) => {
+                    updateParticipantMap();
+                    let newSpeaker = null;
+                    let speakerFound = false;
+
+                    mutations.forEach(m => {
+                        if (m.type === 'attributes' && (m.attributeName === 'class' || m.attributeName === 'data-active-speaker')) {
+                            const el = m.target;
+                            if (el.getAttribute('data-active-speaker') === 'true') {
+                                const id = el.getAttribute('data-participant-id') || 
+                                          (el.closest && el.closest('[data-participant-id]') ? el.closest('[data-participant-id]').getAttribute('data-participant-id') : null);
+                                newSpeaker = window.participantMap[id] || el.innerText.split('\\n')[0].trim();
+                                speakerFound = true;
+                            }
+                        }
+                    });
+
+                    if (speakerFound && newSpeaker && newSpeaker !== window.currentSpeakerName) {
+                        window.currentSpeakerName = newSpeaker;
+                        window.onSpeakerEvent(newSpeaker);
+                    }
+                });
+
+                observer.observe(document.body, { 
+                    attributes: true, 
+                    childList: true, 
+                    subtree: true,
+                    attributeFilter: ['class', 'data-active-speaker']
+                });
+                
+                setInterval(() => {
+                    updateParticipantMap();
+                    const active = document.querySelector('[data-active-speaker="true"]');
+                    if (active) {
+                        const id = active.getAttribute('data-participant-id') || 
+                                  (active.closest && active.closest('[data-participant-id]') ? active.closest('[data-participant-id]').getAttribute('data-participant-id') : null);
+                        const name = window.participantMap[id] || active.innerText.split('\\n')[0].trim();
+                        if (name && name !== window.currentSpeakerName) {
+                            window.currentSpeakerName = name;
+                            window.onSpeakerEvent(name);
+                        }
+                    } else if (window.currentSpeakerName) {
+                        window.currentSpeakerName = null;
+                        window.onSpeakerEvent(null);
+                    }
+                }, 500);
+            }
+            """
+            page.evaluate(js_script)
             
             with _timeline_lock:
                 _speaker_timeline[meeting_id] = []
@@ -597,33 +685,9 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                     last_rescrap_time = current_time
 
                 # ── Track Active Speaker ──────────────────────────────────
-                try:
-                    active_name = None
-                    for selector in ACTIVE_SPEAKER_SELECTORS:
-                        try:
-                            el = page.locator(selector).first
-                            if el.is_visible(timeout=50):
-                                name = el.inner_text().strip()
-                                if name and name.lower() not in SKIP_NAMES:
-                                    active_name = name
-                                    break
-                        except Exception:
-                            continue
-
-                    if active_name:
-                        if active_name != current_speaker:
-                            if current_speaker and current_speaker.lower() not in SKIP_NAMES:
-                                with _timeline_lock:
-                                    _speaker_timeline[meeting_id].append({
-                                        "start": current_start,
-                                        "end": elapsed,
-                                        "name": current_speaker
-                                    })
-                                print(f"[speaker-track] {current_speaker}: {current_start:.1f}s → {elapsed:.1f}s")
-                            current_speaker = active_name
-                            current_start = elapsed
-                except Exception:
-                    pass
+                # Active speaker tracking is now handled by the injected MutationObserver JavaScript.
+                # Sleeping to prevent high CPU usage in this while True loop.
+                time.sleep(1)
 
                 # ── Stop signal from /stop-recording API ──────────────────
                 if stop_flag.is_set():
