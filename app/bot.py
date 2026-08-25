@@ -535,6 +535,13 @@ def join_meet_bot(meet_link: str, meeting_id: int):
             finally:
                 db.close()
 
+            # ─── Scrape participants once admitted ────────────────────────
+            time.sleep(3)
+            scraped = scrape_participants_from_page(page)
+            with _participants_lock:
+                _meeting_participants[meeting_id] = scraped
+            print(f"[participants] Stored for meeting_id={meeting_id}: {scraped}")
+
             # ─── Start active speaker tracker setup ───────────────────────
             print(f"[speaker-track] Started inline for meeting_id={meeting_id}")
             
@@ -592,22 +599,23 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 }
 
                 const observer = new MutationObserver((mutations) => {
-                    const activeEl = document.querySelector('[data-active-speaker="true"]');
-                    let activeSpeakerID = null;
-                    if (activeEl) {
-                        activeSpeakerID = activeEl.getAttribute('data-participant-id') || 
-                                          (activeEl.closest && activeEl.closest('[data-participant-id]') ? activeEl.closest('[data-participant-id]').getAttribute('data-participant-id') : null);
-                    }
-
+                    updateParticipantMap();
                     let newSpeaker = null;
-                    if (activeSpeakerID) {
-                        newSpeaker = window.participantMap[activeSpeakerID];
-                        if (!newSpeaker && activeEl) {
-                            newSpeaker = activeEl.innerText.split('\\n')[0].trim();
-                        }
-                    }
+                    let speakerFound = false;
 
-                    if (newSpeaker !== window.currentSpeakerName) {
+                    mutations.forEach(m => {
+                        if (m.type === 'attributes' && (m.attributeName === 'class' || m.attributeName === 'data-active-speaker')) {
+                            const el = m.target;
+                            if (el.getAttribute('data-active-speaker') === 'true') {
+                                const id = el.getAttribute('data-participant-id') || 
+                                          (el.closest && el.closest('[data-participant-id]') ? el.closest('[data-participant-id]').getAttribute('data-participant-id') : null);
+                                newSpeaker = window.participantMap[id] || el.innerText.split('\\n')[0].trim();
+                                speakerFound = true;
+                            }
+                        }
+                    });
+
+                    if (speakerFound && newSpeaker && newSpeaker !== window.currentSpeakerName) {
                         window.currentSpeakerName = newSpeaker;
                         window.onSpeakerEvent(newSpeaker);
                     }

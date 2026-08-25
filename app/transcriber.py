@@ -40,29 +40,9 @@ def get_dominant_speaker(start: float, end: float, speaker_segments: list) -> st
         if o_end > o_start:
             dur = o_end - o_start
             overlap[seg["speaker"]] = overlap.get(seg["speaker"], 0) + dur
-    if overlap:
-        return max(overlap, key=overlap.get)
-
-    if not speaker_segments:
+    if not overlap:
         return "SPEAKER_00"
-
-    # Fallback: Find the closest speaker segment in time
-    closest_speaker = "SPEAKER_00"
-    min_dist = float('inf')
-    midpoint = (start + end) / 2.0
-    for seg in speaker_segments:
-        if midpoint < seg["start"]:
-            dist = seg["start"] - midpoint
-        elif midpoint > seg["end"]:
-            dist = midpoint - seg["end"]
-        else:
-            dist = 0
-            
-        if dist < min_dist:
-            min_dist = dist
-            closest_speaker = seg["speaker"]
-            
-    return closest_speaker
+    return max(overlap, key=overlap.get)
 
 
 def build_speaker_map(speaker_segments: list, participants: list) -> dict:
@@ -105,40 +85,26 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
 
     # --- Cross-Correlation Timeline Sync ---
     def calculate_total_overlap(offset):
-        overlap_matrix = {}
+        total = 0
         for p_seg in speaker_segments:
-            spk = p_seg["speaker"]
             for t_seg in speaker_timeline:
-                name = t_seg["name"]
                 o_start = max(p_seg["start"], t_seg["start"] + offset)
                 o_end = min(p_seg["end"], t_seg["end"] + offset)
                 if o_end > o_start:
-                    dur = o_end - o_start
-                    if spk not in overlap_matrix:
-                        overlap_matrix[spk] = {}
-                    overlap_matrix[spk][name] = overlap_matrix[spk].get(name, 0.0) + dur
-
-        total = 0.0
-        for spk, names in overlap_matrix.items():
-            if names:
-                total += max(names.values())
+                    total += (o_end - o_start)
         return total
 
     best_offset = 0.0
     max_overlap = -1.0
-    for i in range(-120, 121):
+    for i in range(-30, 31):
         offset = i / 10.0
         overlap = calculate_total_overlap(offset)
         if overlap > max_overlap:
             max_overlap = overlap
             best_offset = offset
 
-    if max_overlap < 2.0:
-        best_offset = 0.0
-        print(f"[transcriber] Low timeline overlap ({max_overlap:.1f}s) — defaulting sync offset to 0.0s")
-    else:
-        print(f"[transcriber] Optimal Audio/Visual Sync Offset: {best_offset} seconds (overlap: {max_overlap:.1f}s)")
-
+    print(f"[transcriber] Optimal Audio/Visual Sync Offset: {best_offset} seconds")
+    
     synced_timeline = []
     for event in speaker_timeline:
         synced_timeline.append({
@@ -173,30 +139,37 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
         else:
             speaker_name_overlap[spk_label] = {"name": None, "overlap": {}}
 
-    # Build final map — handle conflicts / over-segmentation
+    # Build final map — handle conflicts
+    used_names = set()
     speaker_map = {}
     participant_counter = 1
 
-    for spk_label in unique_speakers:
-        overlap_scores = speaker_name_overlap[spk_label]["overlap"]
-        if not overlap_scores:
-            speaker_map[spk_label] = f"Participant {participant_counter}"
-            participant_counter += 1
-            continue
+    sorted_speakers = sorted(
+        unique_speakers,
+        key=lambda s: max(speaker_name_overlap[s]["overlap"].values())
+        if speaker_name_overlap[s]["overlap"] else 0,
+        reverse=True
+    )
 
-        best_name = max(overlap_scores, key=overlap_scores.get)
-        best_dur = overlap_scores[best_name]
-        total_dur = sum(overlap_scores.values())
-        
-        ratio = best_dur / total_dur if total_dur > 0 else 0
-        
-        # Rule 1: Solid overlap (>1.5s) and dominant ratio (>=50%)
-        # Rule 2: Short but exclusive overlap (>=0.5s and >=80% ratio)
-        if (ratio >= 0.50 and best_dur >= 1.5) or (ratio >= 0.80 and best_dur >= 0.5):
+    for spk_label in sorted_speakers:
+        best_name = speaker_name_overlap[spk_label]["name"]
+        overlap_scores = speaker_name_overlap[spk_label]["overlap"]
+
+        if best_name and best_name not in used_names:
             speaker_map[spk_label] = best_name
+            used_names.add(best_name)
         else:
-            speaker_map[spk_label] = f"Participant {participant_counter}"
-            participant_counter += 1
+            sorted_names = sorted(overlap_scores, key=overlap_scores.get, reverse=True)
+            assigned = False
+            for name in sorted_names:
+                if name not in used_names:
+                    speaker_map[spk_label] = name
+                    used_names.add(name)
+                    assigned = True
+                    break
+            if not assigned:
+                speaker_map[spk_label] = f"Participant {participant_counter}"
+                participant_counter += 1
 
     print(f"[transcriber] Timeline-based speaker map: {speaker_map}")
     return speaker_map
@@ -306,7 +279,7 @@ def merge_transcript(whisper_segments, speaker_segments, speaker_map) -> list:
     )
     if transcript:
         return transcript
-
+    
     # Fallback
     return []
 
@@ -436,7 +409,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     # ── Transcribe ────────────────────────────────────────────────────────────
     print("[transcriber] Transcribing...")
     participant_prompt = ", ".join(participants) if participants else "Google Meet"
-
+    
     segments_raw, info = model.transcribe(
         file_path,
         beam_size=5,
@@ -498,7 +471,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
         print('hf_token------->',hf_token)
         if not hf_token:
             raise ValueError("HUGGINGFACE_TOKEN not set")
-
+            
         os.environ["HF_TOKEN"] = hf_token
 
         from pyannote.audio import Pipeline
