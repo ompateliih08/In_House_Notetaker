@@ -139,37 +139,30 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
         else:
             speaker_name_overlap[spk_label] = {"name": None, "overlap": {}}
 
-    # Build final map — handle conflicts
-    used_names = set()
+    # Build final map — handle conflicts / over-segmentation
     speaker_map = {}
     participant_counter = 1
 
-    sorted_speakers = sorted(
-        unique_speakers,
-        key=lambda s: max(speaker_name_overlap[s]["overlap"].values())
-        if speaker_name_overlap[s]["overlap"] else 0,
-        reverse=True
-    )
-
-    for spk_label in sorted_speakers:
-        best_name = speaker_name_overlap[spk_label]["name"]
+    for spk_label in unique_speakers:
         overlap_scores = speaker_name_overlap[spk_label]["overlap"]
+        if not overlap_scores:
+            speaker_map[spk_label] = f"Participant {participant_counter}"
+            participant_counter += 1
+            continue
 
-        if best_name and best_name not in used_names:
+        best_name = max(overlap_scores, key=overlap_scores.get)
+        best_dur = overlap_scores[best_name]
+        total_dur = sum(overlap_scores.values())
+        
+        ratio = best_dur / total_dur if total_dur > 0 else 0
+        
+        # Rule 1: Solid overlap (>1.5s) and dominant ratio (>=50%)
+        # Rule 2: Short but exclusive overlap (>=0.5s and >=80% ratio)
+        if (ratio >= 0.50 and best_dur >= 1.5) or (ratio >= 0.80 and best_dur >= 0.5):
             speaker_map[spk_label] = best_name
-            used_names.add(best_name)
         else:
-            sorted_names = sorted(overlap_scores, key=overlap_scores.get, reverse=True)
-            assigned = False
-            for name in sorted_names:
-                if name not in used_names:
-                    speaker_map[spk_label] = name
-                    used_names.add(name)
-                    assigned = True
-                    break
-            if not assigned:
-                speaker_map[spk_label] = f"Participant {participant_counter}"
-                participant_counter += 1
+            speaker_map[spk_label] = f"Participant {participant_counter}"
+            participant_counter += 1
 
     print(f"[transcriber] Timeline-based speaker map: {speaker_map}")
     return speaker_map
