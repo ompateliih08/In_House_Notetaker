@@ -40,9 +40,29 @@ def get_dominant_speaker(start: float, end: float, speaker_segments: list) -> st
         if o_end > o_start:
             dur = o_end - o_start
             overlap[seg["speaker"]] = overlap.get(seg["speaker"], 0) + dur
-    if not overlap:
+    if overlap:
+        return max(overlap, key=overlap.get)
+
+    if not speaker_segments:
         return "SPEAKER_00"
-    return max(overlap, key=overlap.get)
+
+    # Fallback: Find the closest speaker segment in time
+    closest_speaker = "SPEAKER_00"
+    min_dist = float('inf')
+    midpoint = (start + end) / 2.0
+    for seg in speaker_segments:
+        if midpoint < seg["start"]:
+            dist = seg["start"] - midpoint
+        elif midpoint > seg["end"]:
+            dist = midpoint - seg["end"]
+        else:
+            dist = 0
+            
+        if dist < min_dist:
+            min_dist = dist
+            closest_speaker = seg["speaker"]
+            
+    return closest_speaker
 
 
 def build_speaker_map(speaker_segments: list, participants: list) -> dict:
@@ -85,13 +105,23 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
 
     # --- Cross-Correlation Timeline Sync ---
     def calculate_total_overlap(offset):
-        total = 0
+        overlap_matrix = {}
         for p_seg in speaker_segments:
+            spk = p_seg["speaker"]
             for t_seg in speaker_timeline:
+                name = t_seg["name"]
                 o_start = max(p_seg["start"], t_seg["start"] + offset)
                 o_end = min(p_seg["end"], t_seg["end"] + offset)
                 if o_end > o_start:
-                    total += (o_end - o_start)
+                    dur = o_end - o_start
+                    if spk not in overlap_matrix:
+                        overlap_matrix[spk] = {}
+                    overlap_matrix[spk][name] = overlap_matrix[spk].get(name, 0.0) + dur
+
+        total = 0.0
+        for spk, names in overlap_matrix.items():
+            if names:
+                total += max(names.values())
         return total
 
     best_offset = 0.0
@@ -103,7 +133,11 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
             max_overlap = overlap
             best_offset = offset
 
-    print(f"[transcriber] Optimal Audio/Visual Sync Offset: {best_offset} seconds")
+    if max_overlap < 2.0:
+        best_offset = 0.0
+        print(f"[transcriber] Low timeline overlap ({max_overlap:.1f}s) — defaulting sync offset to 0.0s")
+    else:
+        print(f"[transcriber] Optimal Audio/Visual Sync Offset: {best_offset} seconds (overlap: {max_overlap:.1f}s)")
 
     synced_timeline = []
     for event in speaker_timeline:
