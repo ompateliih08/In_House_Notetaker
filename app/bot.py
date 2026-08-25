@@ -535,13 +535,6 @@ def join_meet_bot(meet_link: str, meeting_id: int):
             finally:
                 db.close()
 
-            # ─── Scrape participants once admitted ────────────────────────
-            time.sleep(3)
-            scraped = scrape_participants_from_page(page)
-            with _participants_lock:
-                _meeting_participants[meeting_id] = scraped
-            print(f"[participants] Stored for meeting_id={meeting_id}: {scraped}")
-
             # ─── Start active speaker tracker setup ───────────────────────
             print(f"[speaker-track] Started inline for meeting_id={meeting_id}")
             

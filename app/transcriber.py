@@ -96,7 +96,7 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
 
     best_offset = 0.0
     max_overlap = -1.0
-    for i in range(-30, 31):
+    for i in range(-120, 121):
         offset = i / 10.0
         overlap = calculate_total_overlap(offset)
         if overlap > max_overlap:
@@ -104,7 +104,7 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
             best_offset = offset
 
     print(f"[transcriber] Optimal Audio/Visual Sync Offset: {best_offset} seconds")
-    
+
     synced_timeline = []
     for event in speaker_timeline:
         synced_timeline.append({
@@ -279,7 +279,7 @@ def merge_transcript(whisper_segments, speaker_segments, speaker_map) -> list:
     )
     if transcript:
         return transcript
-    
+
     # Fallback
     return []
 
@@ -409,7 +409,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     # ── Transcribe ────────────────────────────────────────────────────────────
     print("[transcriber] Transcribing...")
     participant_prompt = ", ".join(participants) if participants else "Google Meet"
-    
+
     segments_raw, info = model.transcribe(
         file_path,
         beam_size=5,
@@ -471,7 +471,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
         print('hf_token------->',hf_token)
         if not hf_token:
             raise ValueError("HUGGINGFACE_TOKEN not set")
-            
+
         os.environ["HF_TOKEN"] = hf_token
 
         from pyannote.audio import Pipeline
