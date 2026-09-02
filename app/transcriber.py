@@ -4,7 +4,34 @@ import subprocess
 import warnings
 import torch
 from dotenv import load_dotenv
+
 load_dotenv()
+
+
+def _normalize_participant_name(text: str | None) -> str:
+    return " ".join((text or "").strip().split())
+
+
+def _prepare_participants(participants: list | None) -> list:
+    cleaned = []
+    seen = set()
+
+    for raw in participants or []:
+        name = _normalize_participant_name(raw)
+        if not name:
+            continue
+
+        lowered = name.lower()
+        if lowered in {"bot", "ai bot", "speaker", "participant"}:
+            continue
+        if "_" in name or name.isdigit():
+            continue
+        if name not in seen:
+            cleaned.append(name)
+            seen.add(name)
+
+    return cleaned
+
 
 def get_audio_duration(file_path: str) -> float:
     try:
@@ -76,100 +103,183 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
     """
     Maps diarizer speaker labels to real names using real-time
     active speaker timeline captured from Google Meet DOM.
-    Near-perfect accuracy — Meet tells us exactly who is speaking.
+
+    Uses Direct Visual Lookup with Majority Vote per Pyannote segment:
+    - For each audio speaker segment, counts total overlap time per visual name
+    - Uses the Hungarian Algorithm for strict 1-to-1 final assignment
+    - Ignores visual events shorter than MIN_VISUAL_EVENT_DURATION (glitch filter)
+    - No sliding offset search — direct lookup is simpler and more reliable
     """
     if not speaker_timeline:
         return {}
 
-    unique_speakers = list(dict.fromkeys(seg["speaker"] for seg in speaker_segments))
+    # ── Configurable glitch filter ────────────────────────────────────────────
+    # Visual events shorter than this (seconds) are treated as Google Meet ring
+    # misfires and ignored. Increase to be more aggressive, decrease to be more
+    # lenient. 1.5s catches most 1-2s ring glitches without discarding real speech.
+    MIN_VISUAL_EVENT_DURATION = 1.5
 
-    # --- Cross-Correlation Timeline Sync ---
-    def calculate_total_overlap(offset):
-        total = 0
-        for p_seg in speaker_segments:
-            for t_seg in speaker_timeline:
-                o_start = max(p_seg["start"], t_seg["start"] + offset)
-                o_end = min(p_seg["end"], t_seg["end"] + offset)
-                if o_end > o_start:
-                    total += (o_end - o_start)
-        return total
+    unique_speakers = list(dict.fromkeys(seg["speaker"] for seg in speaker_segments))
+    all_visual_names = list(dict.fromkeys(e["name"] for e in speaker_timeline))
+
+    # Filter out short glitch events
+    filtered_timeline = [
+        e for e in speaker_timeline
+        if (e["end"] - e["start"]) >= MIN_VISUAL_EVENT_DURATION
+    ]
+    print(f"[transcriber] Visual events: {len(speaker_timeline)} total → "
+          f"{len(filtered_timeline)} kept after {MIN_VISUAL_EVENT_DURATION}s glitch filter")
+
+    if not filtered_timeline:
+        print("[transcriber] No usable visual events after filtering — returning empty map")
+        return {}
+
+    # ── Hungarian 1-to-1 Sync Slider ─────────────────────────────────────────
+    # Dynamically find the FFmpeg hardware startup delay by sliding the timeline
+    # back and forth, scoring each shift using the strict 1-to-1 Hungarian rule.
+    try:
+        import numpy as _np
+        from scipy.optimize import linear_sum_assignment as _lsa
+        _use_hungarian = True
+    except ImportError:
+        _use_hungarian = False
+
+    def get_mapped_overlap(offset):
+        shifted = [{"name": e["name"], "start": e["start"] + offset, "end": e["end"] + offset} for e in
+                   filtered_timeline]
+
+        n_spk = len(unique_speakers)
+        n_name = len(all_visual_names)
+
+        if n_spk == 0 or n_name == 0:
+            return 0.0
+
+        if _use_hungarian:
+            mat = _np.zeros((n_spk, n_name))
+            for i, spk in enumerate(unique_speakers):
+                spk_segs = [s for s in speaker_segments if s["speaker"] == spk]
+                for seg in spk_segs:
+                    for e in shifted:
+                        o_start = max(seg["start"], e["start"])
+                        o_end = min(seg["end"], e["end"])
+                        if o_end > o_start:
+                            j = all_visual_names.index(e["name"])
+                            mat[i, j] += o_end - o_start
+
+            row_ind, col_ind = _lsa(-mat)
+            return float(mat[row_ind, col_ind].sum())
+        else:
+            score_sum = 0.0
+            for spk in unique_speakers:
+                spk_segs = [s for s in speaker_segments if s["speaker"] == spk]
+                name_overlap = {}
+                for seg in spk_segs:
+                    for e in shifted:
+                        o_start = max(seg["start"], e["start"])
+                        o_end = min(seg["end"], e["end"])
+                        if o_end > o_start:
+                            name_overlap[e["name"]] = name_overlap.get(e["name"], 0) + (o_end - o_start)
+                if name_overlap:
+                    score_sum += max(name_overlap.values())
+            return score_sum
 
     best_offset = 0.0
     max_overlap = -1.0
-    for i in range(-30, 31):
+    for i in range(-100, 101):  # ±10s search window for FFmpeg delay
         offset = i / 10.0
-        overlap = calculate_total_overlap(offset)
+        overlap = get_mapped_overlap(offset)
         if overlap > max_overlap:
             max_overlap = overlap
             best_offset = offset
 
     print(f"[transcriber] Optimal Audio/Visual Sync Offset: {best_offset} seconds")
-    
+
     synced_timeline = []
-    for event in speaker_timeline:
+    for event in filtered_timeline:
         synced_timeline.append({
             "name": event["name"],
             "start": event["start"] + best_offset,
             "end": event["end"] + best_offset
         })
-    # ---------------------------------------
 
+    # ── Build speaker × name overlap matrix (Direct Majority Vote) ───────────
     speaker_name_overlap = {}
 
     for spk_label in unique_speakers:
         spk_segs = [s for s in speaker_segments if s["speaker"] == spk_label]
         name_overlap = {}
 
-        for spk_seg in spk_segs:
+        for seg in spk_segs:
             for event in synced_timeline:
-                o_start = max(spk_seg["start"], event["start"])
-                o_end = min(spk_seg["end"], event["end"])
+                o_start = max(seg["start"], event["start"])
+                o_end = min(seg["end"], event["end"])
                 if o_end > o_start:
-                    overlap_dur = o_end - o_start
                     name = event["name"]
-                    name_overlap[name] = name_overlap.get(name, 0) + overlap_dur
+                    name_overlap[name] = name_overlap.get(name, 0) + (o_end - o_start)
+
+        speaker_name_overlap[spk_label] = name_overlap
 
         if name_overlap:
-            best_name = max(name_overlap, key=name_overlap.get)
-            speaker_name_overlap[spk_label] = {
-                "name": best_name,
-                "overlap": name_overlap
-            }
-            print(f"[transcriber] {spk_label} → '{best_name}' (overlaps: {name_overlap})")
+            ranked = sorted(name_overlap.items(), key=lambda x: x[1], reverse=True)
+            best_name, best_score = ranked[0]
+            total = sum(name_overlap.values())
+            confidence = best_score / total if total > 0 else 0
+            if len(ranked) > 1:
+                second_name, second_score = ranked[1]
+                margin = (best_score - second_score) / best_score if best_score > 0 else 0
+                if margin < 0.15:
+                    print(f"[transcriber] LOW CONFIDENCE: {spk_label} → '{best_name}' "
+                          f"only beats '{second_name}' by {margin:.0%} — flip risk "
+                          f"(overlaps: {name_overlap})")
+            print(f"[transcriber] {spk_label} → '{best_name}' "
+                  f"({confidence:.0%} confidence, overlaps: {name_overlap})")
         else:
-            speaker_name_overlap[spk_label] = {"name": None, "overlap": {}}
+            print(f"[transcriber] {spk_label} → no overlapping DOM events")
 
-    # Build final map — handle conflicts
-    used_names = set()
+    # ── Hungarian Algorithm: strict 1-to-1 optimal assignment ────────────────
+    all_names = sorted({n for overlap in speaker_name_overlap.values() for n in overlap})
     speaker_map = {}
     participant_counter = 1
 
-    sorted_speakers = sorted(
-        unique_speakers,
-        key=lambda s: max(speaker_name_overlap[s]["overlap"].values())
-        if speaker_name_overlap[s]["overlap"] else 0,
-        reverse=True
-    )
+    if all_names:
+        try:
+            import numpy as np
+            from scipy.optimize import linear_sum_assignment
 
-    for spk_label in sorted_speakers:
-        best_name = speaker_name_overlap[spk_label]["name"]
-        overlap_scores = speaker_name_overlap[spk_label]["overlap"]
+            cost = np.zeros((len(unique_speakers), len(all_names)))
+            for i, spk_label in enumerate(unique_speakers):
+                overlap = speaker_name_overlap[spk_label]
+                for j, name in enumerate(all_names):
+                    cost[i, j] = -overlap.get(name, 0.0)
 
-        if best_name and best_name not in used_names:
-            speaker_map[spk_label] = best_name
-            used_names.add(best_name)
-        else:
-            sorted_names = sorted(overlap_scores, key=overlap_scores.get, reverse=True)
-            assigned = False
-            for name in sorted_names:
-                if name not in used_names:
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for i, j in zip(row_ind, col_ind):
+                spk_label = unique_speakers[i]
+                name = all_names[j]
+                if -cost[i, j] > 0:
                     speaker_map[spk_label] = name
-                    used_names.add(name)
-                    assigned = True
-                    break
-            if not assigned:
-                speaker_map[spk_label] = f"Participant {participant_counter}"
-                participant_counter += 1
+
+        except Exception as e:
+            print(f"[transcriber] Hungarian assignment unavailable ({e}) — falling back to greedy")
+            used_names = set()
+            sorted_speakers = sorted(
+                unique_speakers,
+                key=lambda s: max(speaker_name_overlap[s].values()) if speaker_name_overlap[s] else 0,
+                reverse=True
+            )
+            for spk_label in sorted_speakers:
+                overlap_scores = speaker_name_overlap[spk_label]
+                for name in sorted(overlap_scores, key=overlap_scores.get, reverse=True):
+                    if name not in used_names:
+                        speaker_map[spk_label] = name
+                        used_names.add(name)
+                        break
+
+    # Fill any unmapped speakers
+    for spk_label in unique_speakers:
+        if spk_label not in speaker_map:
+            speaker_map[spk_label] = f"Participant {participant_counter}"
+            participant_counter += 1
 
     print(f"[transcriber] Timeline-based speaker map: {speaker_map}")
     return speaker_map
@@ -178,12 +288,13 @@ def build_speaker_map_from_timeline(speaker_segments: list, speaker_timeline: li
 def normalize_text(text: str) -> str:
     return " ".join((text or "").strip().split())
 
+
 def get_dominant_speaker_with_padding(
-    start: float,
-    end: float,
-    speaker_segments: list,
-    default: str = "SPEAKER_00",
-    padding: float = 0.12,
+        start: float,
+        end: float,
+        speaker_segments: list,
+        default: str = "SPEAKER_00",
+        padding: float = 0.12,
 ) -> str:
     if end <= start:
         mid = start
@@ -195,11 +306,12 @@ def get_dominant_speaker_with_padding(
 
     return get_dominant_speaker(start, end, speaker_segments)
 
+
 def build_word_level_turns(
-    whisper_segments: list,
-    speaker_segments: list,
-    speaker_map: dict,
-    max_gap_to_merge: float = 1.2,
+        whisper_segments: list,
+        speaker_segments: list,
+        speaker_map: dict,
+        max_gap_to_merge: float = 1.2,
 ) -> list:
     word_items = []
     for seg in whisper_segments:
@@ -271,6 +383,7 @@ def build_word_level_turns(
 
     return turns
 
+
 def merge_transcript(whisper_segments, speaker_segments, speaker_map) -> list:
     transcript = build_word_level_turns(
         whisper_segments=whisper_segments,
@@ -279,7 +392,7 @@ def merge_transcript(whisper_segments, speaker_segments, speaker_map) -> list:
     )
     if transcript:
         return transcript
-    
+
     # Fallback
     return []
 
@@ -338,6 +451,9 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     if not os.path.exists(file_path):
         return {"error": f"Audio file not found: {file_path}"}
 
+    participants = _prepare_participants(participants)
+    participant_count = len(participants)
+
     # ── Audio Cleanup (Noise Reduction) ───────────────────────────────────────
     clean_path = None
     try:
@@ -360,6 +476,7 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     duration = get_audio_duration(file_path)
     print(f"[transcriber] Duration: {duration:.1f}s")
     print(f"[transcriber] Participants: {participants}")
+    print(f"[transcriber] Participant count hint: {participant_count}")
     print(f"[transcriber] Timeline events: {len(speaker_timeline or [])}")
 
     if duration < 30:
@@ -409,14 +526,14 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
     # ── Transcribe ────────────────────────────────────────────────────────────
     print("[transcriber] Transcribing...")
     participant_prompt = ", ".join(participants) if participants else "Google Meet"
-    
+
     segments_raw, info = model.transcribe(
         file_path,
         beam_size=5,
         word_timestamps=True,
         language=use_language,
         vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=2000),
+        vad_parameters=dict(min_silence_duration_ms=1000),
         initial_prompt=f"Meeting participants: {participant_prompt}"
     )
 
@@ -450,7 +567,8 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
         import whisperx
         model_a, metadata = whisperx.load_align_model(language_code=info.language, device=device)
         audio_wx = whisperx.load_audio(file_path)
-        aligned_result = whisperx.align(whisper_segments, model_a, metadata, audio_wx, device, return_char_alignments=False)
+        aligned_result = whisperx.align(whisper_segments, model_a, metadata, audio_wx, device,
+                                        return_char_alignments=False)
         whisper_segments = aligned_result["segments"]
         print("[transcriber] WhisperX alignment complete. Timestamps are now perfect.")
     except Exception as e:
@@ -459,8 +577,8 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
 
     # ── Diarization ───────────────────────────────────────────────────────────
     speaker_segments = []
-    num_spk = len(participants) if participants and len(participants) >= 2 else None
-    print(f"[transcriber] Diarizing with num_speakers={num_spk}")
+    expected_speakers = participant_count if participant_count > 0 else None
+    print(f"[transcriber] Diarizing with expected_speakers={expected_speakers}")
 
     # Try 1: pyannote (best accuracy)
     try:
@@ -468,10 +586,10 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
         warnings.filterwarnings("ignore")
 
         hf_token = os.environ.get("HUGGINGFACE_TOKEN")
-        print('hf_token------->',hf_token)
+        print('hf_token------->', hf_token)
         if not hf_token:
             raise ValueError("HUGGINGFACE_TOKEN not set")
-            
+
         os.environ["HF_TOKEN"] = hf_token
 
         from pyannote.audio import Pipeline
@@ -480,9 +598,13 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
             token=hf_token
         )
 
-        # Use a flexible range so Pyannote isn't forced to hallucinate voices if someone is silent
-        if num_spk and num_spk >= 2:
-            diarization = pipeline(file_path, min_speakers=1, max_speakers=num_spk)
+        # Keep the speaker count tied to the cleaned participant list.
+        if expected_speakers:
+            diarization = pipeline(
+                file_path,
+                min_speakers=expected_speakers,
+                max_speakers=expected_speakers,
+            )
         else:
             diarization = pipeline(file_path)
 
@@ -529,10 +651,10 @@ def transcribe_with_diarization(file_path: str, participants: list = None, speak
 
             from simple_diarizer.diarizer import Diarizer
             diar = Diarizer(embed_model="xvec", cluster_method="sc")
-            threshold = 0.5 if num_spk else 0.3
+            threshold = 0.5 if expected_speakers else 0.3
             segments = diar.diarize(
                 file_path,
-                num_speakers=num_spk,
+                num_speakers=expected_speakers,
                 threshold=threshold
             )
 

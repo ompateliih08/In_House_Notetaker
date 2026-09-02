@@ -1,3 +1,4 @@
+# bot.py :
 import time
 import subprocess
 import signal
@@ -121,7 +122,7 @@ def scrape_participants_from_page(page) -> list:
         "option", "settings", "audio", "video", "camera", "keyboard",
         "arrow", "others", "might", "still", "see", "your", "full",
         "frame_person", "more_vert", "videocam", "mic", "call_end",
-        "ai bot", "bot","show in a tile"
+        "ai bot", "bot", "show in a tile"
     ]
 
     def is_valid_name(text: str) -> bool:
@@ -486,7 +487,9 @@ def join_meet_bot(meet_link: str, meeting_id: int):
 
             # ── Handle denial ─────────────────────────────────────────────
             if denied:
-                print(f"[bot] Marking meeting as not_admitted for meeting_id={meeting_id}")
+                print(f"[bot] Denied by host — stopping recording and killing Chrome for meeting_id={meeting_id}")
+                stop_audio_recording(meeting_id)
+                kill_chrome_profile()
                 db_denied = SessionLocal()
                 try:
                     crud.mark_meeting_not_admitted(db_denied, meeting_id)
@@ -535,20 +538,16 @@ def join_meet_bot(meet_link: str, meeting_id: int):
             finally:
                 db.close()
 
-            # ─── Scrape participants once admitted ────────────────────────
-            time.sleep(3)
-            scraped = scrape_participants_from_page(page)
-            with _participants_lock:
-                _meeting_participants[meeting_id] = scraped
-            print(f"[participants] Stored for meeting_id={meeting_id}: {scraped}")
+            # ─── Start observer IMMEDIATELY (before sleep/scraping) ───────
+            # Critical: observer must start at t=0 so the very first speaker
+            # event is captured. Delaying it by 3-5s was causing the first
+            # speaker to be missed → permanent vice-versa name flip.
+            print(f"[speaker-track] Starting observer for meeting_id={meeting_id}")
 
-            # ─── Start active speaker tracker setup ───────────────────────
-            print(f"[speaker-track] Started inline for meeting_id={meeting_id}")
-            
             current_speaker = None
             current_start = 0.0
             SKIP_NAMES = {"ai bot", "bot", ""}
-            
+
             def handle_speaker_event(name):
                 nonlocal current_speaker, current_start
                 elapsed = time.time() - recording_start_time
@@ -566,7 +565,7 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                                 "name": current_speaker
                             })
                         print(f"[speaker-track] {current_speaker}: {current_start:.1f}s → {elapsed:.1f}s")
-                    
+
                     current_speaker = name
                     current_start = elapsed
 
@@ -581,17 +580,17 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                     document.querySelectorAll('[data-participant-id]').forEach(el => {
                         const id = el.getAttribute('data-participant-id');
                         let name = null;
-                        
+
                         const nameEl = el.querySelector('[data-self-name]');
                         if(nameEl) name = nameEl.textContent;
-                        
+
                         if(!name) {
                             const listitem = el.closest('[role="listitem"]');
                             if(listitem) name = listitem.getAttribute('aria-label');
                         }
-                        
+
                         if(!name) name = el.innerText.split('\\n')[0].trim();
-                        
+
                         if(name && name.length > 1) {
                             window.participantMap[id] = name;
                         }
@@ -627,7 +626,7 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                     subtree: true,
                     attributeFilter: ['class', 'data-active-speaker']
                 });
-                
+
                 setInterval(() => {
                     updateParticipantMap();
                     const active = document.querySelector('[data-active-speaker="true"]');
@@ -646,16 +645,76 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                 }, 500);
             }
             """
-            page.evaluate(js_script)
-            
             with _timeline_lock:
                 _speaker_timeline[meeting_id] = []
-                
+
+            page.evaluate(js_script)
+
+            # ─── Scrape participants (observer already running) ───────────
+            # Sleep 3s to let the page settle, then scrape.
+            # The observer is already watching so no events are missed.
+            time.sleep(3)
+            scraped = scrape_participants_from_page(page)
+            with _participants_lock:
+                _meeting_participants[meeting_id] = scraped
+            print(f"[participants] Stored for meeting_id={meeting_id}: {scraped}")
+
+            # ─── DOM Diagnostic (temporary) ───────────────────────────────
+            # This will print what attributes Google Meet currently uses
+            # so we can fix the active speaker observer.
+            try:
+                dom_dump = page.evaluate("""
+                                         () => {
+                                             const results = [];
+
+                                             // Check what active-speaker-like attributes exist anywhere
+                                             const allEls = document.querySelectorAll('*');
+                                             const attrSeen = {};
+                                             allEls.forEach(el => {
+                                                 for (const attr of el.attributes) {
+                                                     if (
+                                                         attr.name.includes('active') ||
+                                                         attr.name.includes('speaker') ||
+                                                         attr.name.includes('talking') ||
+                                                         attr.name.includes('muted') ||
+                                                         attr.name.includes('audio') ||
+                                                         attr.value === 'true'
+                                                     ) {
+                                                         const key = attr.name + '=' + attr.value;
+                                                         if (!attrSeen[key]) {
+                                                             attrSeen[key] = el.tagName + ' | ' + (el.className || '').slice(0, 60);
+                                                         }
+                                                     }
+                                                 }
+                                             });
+
+                                             // Also check data-participant-id elements specifically
+                                             document.querySelectorAll('[data-participant-id]').forEach(el => {
+                                                 const attrs = {};
+                                                 for (const a of el.attributes) {
+                                                     attrs[a.name] = a.value;
+                                                 }
+                                                 results.push('PARTICIPANT_EL: ' + JSON.stringify(attrs).slice(0, 200));
+                                             });
+
+                                             return {
+                                                 interesting_attrs: attrSeen,
+                                                 participant_els: results
+                                             };
+                                         }
+                                         """)
+                print(f"[dom-diagnostic] Interesting attributes found: {dom_dump.get('interesting_attrs', {})}")
+                for line in dom_dump.get('participant_els', []):
+                    print(f"[dom-diagnostic] {line}")
+            except Exception as diag_err:
+                print(f"[dom-diagnostic] Failed: {diag_err}")
+            # ─────────────────────────────────────────────────────────────
+
             # ─── Stay in meeting ──────────────────────────────────────────
-            max_seconds = 300
+            max_seconds = 600
             last_rescrap_time = recording_start_time
             last_check_removed_time = recording_start_time
-            
+
             removed_texts = [
                 "you've been removed",
                 "you have been removed",
@@ -669,7 +728,7 @@ def join_meet_bot(meet_link: str, meeting_id: int):
             while True:
                 current_time = time.time()
                 elapsed = current_time - recording_start_time
-                
+
                 if elapsed >= max_seconds:
                     break
 
@@ -742,7 +801,7 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                         page_text = page.locator("body").inner_text().lower()
                         if any(text in page_text for text in removed_texts):
                             print(f"Bot removed/left meeting_id={meeting_id}")
-                            
+
                             # Save final speaker segment
                             if current_speaker and current_speaker.lower() not in SKIP_NAMES:
                                 with _timeline_lock:
@@ -751,6 +810,11 @@ def join_meet_bot(meet_link: str, meeting_id: int):
                                         "end": elapsed,
                                         "name": current_speaker
                                     })
+
+                            # ── Stop recording & kill Chrome immediately ──────
+                            print(f"[bot] Stopping recording and killing Chrome for meeting_id={meeting_id}")
+                            stop_audio_recording(meeting_id)
+                            kill_chrome_profile()
 
                             db_proc2 = SessionLocal()
                             try:
